@@ -1,0 +1,6 @@
+{
+  "name": "Aethel",
+  "description": "A procedural 500x500 km 3D open-world superhero prototype featuring chunked LOD terrain streaming, floating-origin precision, running, and high-speed flight.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
