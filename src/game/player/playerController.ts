@@ -3,6 +3,7 @@ import type { HeroSpec } from '../../data/heroes';
 import { MOVEMENT_CONFIG } from '../../data/movementConfig';
 import { WORLD_CONFIG } from '../../data/worldConfig';
 import { getTerrainHeight } from '../world/terrainMath';
+import type { CitySystem } from '../world/citySystem';
 import type { HeroRig } from './heroModel';
 
 export type MovementMode =
@@ -123,8 +124,9 @@ const _ikRight = { hipX: 0, kneeX: 0 };
  * Flight: takeoff, hover, cruise, boost, braking, and landing states with inertia, banking & pitching.
  */
 export class PlayerController {
-  public readonly rig: HeroRig;
-  public readonly spec: HeroSpec;
+  public rig: HeroRig;
+  public spec: HeroSpec;
+  private city: CitySystem | null = null;
 
   // Fixed-timestep simulation state (previous + current for interpolation)
   public readonly prevPos = new THREE.Vector3();
@@ -199,6 +201,27 @@ export class PlayerController {
     this.renderGroundY = gy;
     this.rig.root.position.copy(this.renderPos);
     this.rig.root.rotation.y = this.renderYaw;
+  }
+
+  public setHero(nextRig: HeroRig, nextSpec: HeroSpec): void {
+    this.rig = nextRig;
+    this.spec = nextSpec;
+    this.rig.root.position.copy(this.renderPos);
+    this.rig.root.rotation.y = this.renderYaw;
+  }
+
+  public setCitySystem(city: CitySystem | null): void {
+    this.city = city;
+  }
+
+  private sampleSurfaceY(worldX: number, worldZ: number, currentY: number, minSeaOffset = -0.05): number {
+    const terrainY = Math.max(
+      WORLD_CONFIG.seaLevel + minSeaOffset,
+      getTerrainHeight(worldX, worldZ, 'full'),
+    );
+    if (!this.city) return terrainY;
+    const cityY = this.city.sampleFloorY(worldX, worldZ, currentY, 0.85);
+    return cityY !== null && cityY > terrainY ? cityY : terrainY;
   }
 
   public applyOriginShift(dx: number, dz: number): void {
@@ -325,10 +348,11 @@ export class PlayerController {
       this.velocity.z = Math.max(0, this.velocity.z);
     }
 
-    // Cache ground elevation at new simulation coordinate
-    this.currGroundY = Math.max(
-      WORLD_CONFIG.seaLevel - 0.05,
-      getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
+    // Cache surface elevation (terrain, sidewalk, or skyscraper roof!) at new simulation coordinate
+    this.currGroundY = this.sampleSurfaceY(
+      originX + this.currPos.x,
+      originZ + this.currPos.z,
+      this.currPos.y,
     );
 
     // Track stride phase strictly from actual horizontal displacement on ground (zero foot slide!)
@@ -361,19 +385,20 @@ export class PlayerController {
     this.isBoosting = false;
     this.flightLandingTimer = Math.max(0, this.flightLandingTimer - dt);
 
-    // Choose target gait speed: Walk (toggled), Jog (default), or Sprint (Shift)
+    // Choose target gait speed scaled by active hero's movement tuning
+    const mv = this.spec.movement;
     let targetSpeed = 0;
     let accelLambda: number = cfg.stopDecel;
     if (hasWish) {
       if (input.sprint && !input.walkMode) {
-        targetSpeed = cfg.sprintSpeed;
-        accelLambda = cfg.sprintAccel;
+        targetSpeed = cfg.sprintSpeed * mv.speedScale;
+        accelLambda = cfg.sprintAccel * mv.accelScale;
       } else if (input.walkMode) {
-        targetSpeed = cfg.walkSpeed;
-        accelLambda = cfg.walkAccel;
+        targetSpeed = cfg.walkSpeed * mv.speedScale;
+        accelLambda = cfg.walkAccel * mv.accelScale;
       } else {
-        targetSpeed = cfg.jogSpeed;
-        accelLambda = cfg.jogAccel;
+        targetSpeed = cfg.jogSpeed * mv.speedScale;
+        accelLambda = cfg.jogAccel * mv.accelScale;
       }
     }
 
@@ -395,7 +420,7 @@ export class PlayerController {
       }
     }
 
-    const effAccel = this.isGrounded ? accelLambda : hasWish ? cfg.airControlAccel : cfg.airDrag;
+    const effAccel = this.isGrounded ? accelLambda : hasWish ? cfg.airControlAccel * mv.accelScale : cfg.airDrag;
     const vxTarget = hasWish ? _moveWish.x * targetSpeed : 0;
     const vzTarget = hasWish ? _moveWish.z * targetSpeed : 0;
     this.velocity.x = damp(this.velocity.x, vxTarget, effAccel, dt);
@@ -406,8 +431,9 @@ export class PlayerController {
     if (hasWish) {
       const desiredYaw = Math.atan2(-_moveWish.x, -_moveWish.z);
       const diff = normalizeAngle(desiredYaw - this.currYaw);
-      const desiredRate = THREE.MathUtils.clamp(diff * 8.0, -cfg.maxTurnRate, cfg.maxTurnRate);
-      this.turnVelocity = damp(this.turnVelocity, desiredRate, cfg.turnAccelLambda, dt);
+      const maxTurn = cfg.maxTurnRate * mv.turnScale;
+      const desiredRate = THREE.MathUtils.clamp(diff * 8.0 * mv.turnScale, -maxTurn, maxTurn);
+      this.turnVelocity = damp(this.turnVelocity, desiredRate, cfg.turnAccelLambda * mv.turnScale, dt);
       const stepYaw = this.turnVelocity * dt;
       if (Math.abs(stepYaw) > Math.abs(diff)) {
         this.currYaw = desiredYaw;
@@ -437,9 +463,10 @@ export class PlayerController {
     }
 
     // Vertical gravity integration (with optional faster power-dive when holding descend in mid-air)
-    const preFloorY = Math.max(
-      WORLD_CONFIG.seaLevel - 0.05,
-      getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
+    const preFloorY = this.sampleSurfaceY(
+      originX + this.currPos.x,
+      originZ + this.currPos.z,
+      this.currPos.y,
     );
     this.heightAboveFloor = Math.max(0, this.currPos.y - preFloorY);
 
@@ -461,9 +488,25 @@ export class PlayerController {
 
     this.currPos.addScaledVector(this.velocity, dt);
 
-    const floorY = Math.max(
-      WORLD_CONFIG.seaLevel - 0.05,
-      getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
+    // Solid building wall collision + smooth sliding for ground running/jumping
+    if (this.city) {
+      const resolved = this.city.resolveCollisions(
+        originX + this.currPos.x,
+        this.currPos.y,
+        originZ + this.currPos.z,
+        this.velocity,
+      );
+      if (resolved.hit) {
+        this.currPos.x = resolved.x - originX;
+        this.currPos.y = resolved.y;
+        this.currPos.z = resolved.z - originZ;
+      }
+    }
+
+    const floorY = this.sampleSurfaceY(
+      originX + this.currPos.x,
+      originZ + this.currPos.z,
+      this.currPos.y,
     );
     this.heightAboveFloor = Math.max(0, this.currPos.y - floorY);
 
@@ -555,9 +598,10 @@ export class PlayerController {
     this.brakeBlend = damp(this.brakeBlend, isBraking ? 1 : 0, 7.5, dt);
     this.isBoosting = input.sprint && hasWish && !isBraking;
 
-    const targetHorizSpeed = this.isBoosting ? cfg.boostSpeed : cfg.cruiseSpeed;
+    const mv = this.spec.movement;
+    const targetHorizSpeed = (this.isBoosting ? cfg.boostSpeed : cfg.cruiseSpeed) * mv.flightScale;
     const vertWish = (input.jump ? 1 : 0) - (input.descend ? 1 : 0);
-    const baseVertSpeed = vertWish > 0 ? cfg.climbSpeed : cfg.diveSpeed;
+    const baseVertSpeed = (vertWish > 0 ? cfg.climbSpeed : cfg.diveSpeed) * mv.flightScale;
     const targetVertSpeed = vertWish * baseVertSpeed * (this.isBoosting ? cfg.boostClimbScale : 1);
 
     _targetVel.set(
@@ -569,9 +613,9 @@ export class PlayerController {
     const accelLambda = isBraking
       ? cfg.brakeDrag
       : this.isBoosting
-        ? cfg.boostAccel
+        ? cfg.boostAccel * mv.accelScale
         : hasWish
-          ? cfg.cruiseAccel
+          ? cfg.cruiseAccel * mv.accelScale
           : cfg.idleDrag;
 
     this.velocity.x = damp(this.velocity.x, _targetVel.x, accelLambda, dt);
@@ -589,16 +633,33 @@ export class PlayerController {
 
     this.currPos.addScaledVector(this.velocity, dt);
 
+    // Solid building wall collision + smooth sliding for flying (and Solaris Gate arch fly-through!)
+    if (this.city) {
+      const resolved = this.city.resolveCollisions(
+        originX + this.currPos.x,
+        this.currPos.y,
+        originZ + this.currPos.z,
+        this.velocity,
+      );
+      if (resolved.hit) {
+        this.currPos.x = resolved.x - originX;
+        this.currPos.y = resolved.y;
+        this.currPos.z = resolved.z - originZ;
+      }
+    }
+
     // Altitude ceiling
     if (this.currPos.y > cfg.maxAltitude) {
       this.currPos.y = cfg.maxAltitude;
       if (this.velocity.y > 0) this.velocity.y = 0;
     }
 
-    // Check ground proximity for smooth landing pose & automatic touchdown
-    const floorY = Math.max(
-      WORLD_CONFIG.seaLevel + 0.05,
-      getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
+    // Check ground/rooftop proximity for smooth landing pose & automatic touchdown
+    const floorY = this.sampleSurfaceY(
+      originX + this.currPos.x,
+      originZ + this.currPos.z,
+      this.currPos.y,
+      0.05,
     );
     const heightAboveFloor = this.currPos.y - floorY;
 

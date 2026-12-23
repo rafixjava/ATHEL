@@ -4,7 +4,7 @@ import type { DroneAIState } from '../ai/droneManager';
 
 export interface RewindEnemySlot {
   id: number;
-  kind: 'drone' | 'wraith';
+  kind: 'drone' | 'wraith' | 'boss';
   realm: 'normal' | 'phase';
   worldX: number;
   worldY: number;
@@ -16,6 +16,7 @@ export interface RewindEnemySlot {
   maxHp: number;
   state: DroneAIState;
   alive: boolean;
+  missionTag?: string;
 }
 
 export interface RewindSnapshot {
@@ -49,6 +50,7 @@ function createEmptyEnemySlot(): RewindEnemySlot {
     maxHp: 1,
     state: 'patrol',
     alive: false,
+    missionTag: undefined,
   };
 }
 

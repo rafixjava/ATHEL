@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isInsideCityBounds } from '../../data/cityConfig';
 import { WORLD_CONFIG } from '../../data/worldConfig';
 import { hash2D } from './noise';
 import {
@@ -391,8 +392,9 @@ export class ChunkManager {
       const wx = worldX + lx;
       const wz = worldZ + lz;
 
-      // Keep spawn overlook clear so hero stands on an open dramatic vantage point.
+      // Keep spawn overlook and Solis Prime city grid clear of wild trees.
       if (Math.hypot(wx - WORLD_CONFIG.spawnX, wz - WORLD_CONFIG.spawnZ) < 42) continue;
+      if (isInsideCityBounds(wx, wz, 34)) continue;
       if (getRiverFactor(wx, wz) > 0.42) continue;
 
       const h = getTerrainHeight(wx, wz, 'full');
@@ -425,6 +427,7 @@ export class ChunkManager {
       const wx = worldX + lx;
       const wz = worldZ + lz;
       if (Math.hypot(wx - WORLD_CONFIG.spawnX, wz - WORLD_CONFIG.spawnZ) < 28) continue;
+      if (isInsideCityBounds(wx, wz, 28)) continue;
       const h = getTerrainHeight(wx, wz, 'full');
       if (h < 2) continue;
       const slope = getTerrainSlope(wx, wz, 8);

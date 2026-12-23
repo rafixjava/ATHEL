@@ -114,7 +114,13 @@ export function getTerrainHeight(x: number, z: number, detailLevel: 'full' | 'co
     const site = REGION_SITES[i];
     if (site.targetElevation === undefined) continue;
     const d = Math.hypot(x - site.x, z - site.z);
-    if (d < site.radius * 1.45) {
+    if (site.kind === 'capital') {
+      // Perfectly flat urban grid core so roads, plazas, and towers sit completely flush
+      if (d < site.radius * 1.48) {
+        const blend = 1 - smoothstep(site.radius * 0.78, site.radius * 1.48, d);
+        h = lerp(h, site.targetElevation, blend);
+      }
+    } else if (d < site.radius * 1.45) {
       const blend = 1 - smoothstep(site.radius * 0.55, site.radius * 1.45, d);
       h = lerp(h, site.targetElevation + rolling * 4, blend * 0.88);
     }

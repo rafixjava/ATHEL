@@ -132,6 +132,62 @@ export const POWERS_CONFIG = {
       b: { label: 'Citadel Spire Gate', x: -160, z: 360, altAboveGround: 10.0 },
     },
   ],
+
+  switching: {
+    cooldownSec: 1.5,
+    transitionSec: 0.38,
+    radialKeyCode: 'KeyR',
+    radialKeyLabel: 'R',
+    /** Slow factor applied while the radial hero wheel is held open. */
+    wheelTimeScale: 0.15,
+  },
+
+  signatureKeyCode: 'Digit4',
+  signatureKeyLabel: '4',
+
+  /** Meridian's 5th-dimension power: alternate-timeline Echo replaying last 3s of attacks. */
+  echo: {
+    energyCost: 26,
+    cooldownSec: 9.0,
+    historyWindowSec: 3.0,
+    sampleIntervalSec: 0.1,
+    activeDurationSec: 3.2,
+    meleeRadius: 7.5,
+    blastDamageScale: 0.78,
+    color: 0x67e8f9,
+  },
+
+  /** Bastion's 5th-dimension power: local Gravity bend (Pull -> Lift -> Slam). */
+  gravity: {
+    energyCost: 20,
+    cooldownSec: 2.2,
+    slamCooldownSec: 5.5,
+    radius: 26,
+    centerForwardOffset: 16,
+    pullStrength: 34,
+    pullDamage: 12,
+    liftHeight: 13.5,
+    liftDurationSec: 2.6,
+    slamDamage: 54,
+    slamRadius: 28,
+    slamDownSpeed: 64,
+    colorPull: 0xfbbf24,
+    colorLift: 0xf59e0b,
+    colorSlam: 0xf97316,
+  },
+
+  /** Vesper's 5th-dimension power: Probability superposition (mark 3 positions & collapse). */
+  probability: {
+    energyCost: 24,
+    cooldownSec: 6.0,
+    durationSec: 4.5,
+    spreadRadius: 15,
+    strikeRange: 28,
+    strikeDamage: 48,
+    strikeRadius: 8.5,
+    color: 0x34d399,
+    selectedColor: 0xffffff,
+  },
 } as const;
 
 export const REWIND_BUFFER_CAPACITY = Math.round(

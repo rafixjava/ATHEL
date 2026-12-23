@@ -5,13 +5,13 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { COMBAT_CONFIG } from '../../data/combatConfig';
-import { ACTIVE_STAGE_HERO, type PowerIconId } from '../../data/heroes';
+import { HERO_ROSTER, type HeroSpec, type PowerIconId } from '../../data/heroes';
 import { MOVEMENT_CONFIG } from '../../data/movementConfig';
 import { POWERS_CONFIG } from '../../data/powersConfig';
 import { WORLD_CONFIG } from '../../data/worldConfig';
 import { DroneManager, type DroneEntity, type WorldRealm } from '../ai/droneManager';
 import { CombatSystem } from '../combat/combatSystem';
-import { buildHeroModel } from '../player/heroModel';
+import { buildHeroModel, type HeroRig } from '../player/heroModel';
 import {
   type InputState,
   PlayerController,
@@ -19,13 +19,24 @@ import {
 } from '../player/playerController';
 import { PhaseRiftManager } from '../powers/phaseRifts';
 import { RewindSystem } from '../powers/rewindBuffer';
+import { SignaturePowersSystem } from '../powers/signaturePowers';
 import { ChunkManager } from '../world/chunkManager';
+import { CitySystem } from '../world/citySystem';
 import { OceanSurface } from '../world/ocean';
 import { SkyDome } from '../world/sky';
 import { getRegionName, getTerrainHeight } from '../world/terrainMath';
 import { createProceduralTextures, type ProceduralTextures } from '../world/textures';
 import { SoundEngine } from './audio';
 import { CameraRig } from './cameraRig';
+import { MissionManager, type MissionCallbacks, type MissionHudState } from '../missions/missionManager';
+import { MISSIONS } from '../../data/missions';
+import { hasSavedGame, readSave, writeSave } from './saveSystem';
+import {
+  DEFAULT_KEY_BINDINGS,
+  GRAPHICS_PRESET_INFO,
+  type GameSettings,
+  type KeyBindings,
+} from './settings';
 
 export type GamePhase = 'title' | 'playing' | 'paused';
 
@@ -42,8 +53,43 @@ export interface PowerHudState {
   statusText?: string;
 }
 
+export interface HeroRosterHudItem {
+  id: HeroSpec['id'];
+  codename: string;
+  role: string;
+  hotkey: string;
+  accentHex: string;
+  health: number;
+  maxHealth: number;
+  energy: number;
+  maxEnergy: number;
+  signatureName: string;
+  active: boolean;
+}
+
+interface HeroRuntimeState {
+  health: number;
+  energy: number;
+  energyRegenDelayTimer: number;
+  comboStep: number;
+  blastCooldown: number;
+  dodgeCooldown: number;
+  timeSlowCooldown: number;
+  rewindCooldown: number;
+  phaseCooldown: number;
+  signatureCooldown: number;
+}
+
 export interface HudSnapshot {
+  activeHeroId: HeroSpec['id'];
+  activeHeroIndex: number;
   heroName: string;
+  heroRole: string;
+  heroAccentHex: string;
+  switchCooldown: number;
+  switchFlash: number;
+  radialOpen: boolean;
+  roster: HeroRosterHudItem[];
   regionName: string;
   mode: PlayerTelemetry['mode'];
   speedKmh: number;
@@ -82,6 +128,13 @@ export interface HudSnapshot {
     state: DroneEntity['state'];
     distanceM: number;
   } | null;
+  worldX: number;
+  worldZ: number;
+  worldMapOpen: boolean;
+  hasSave: boolean;
+  saveToast: { text: string; isError: boolean } | null;
+  enemyDots: Array<{ x: number; z: number; kind: 'drone' | 'wraith' | 'boss' }>;
+  mission: MissionHudState;
 }
 
 export interface EngineCallbacks {
@@ -120,16 +173,32 @@ export class AethelEngine {
   private readonly scene: THREE.Scene;
   private readonly cameraRig: CameraRig;
   private readonly composer: EffectComposer | null;
+  private readonly bloomPass: UnrealBloomPass | null;
+  private bloomEnabled = true;
+  private currentShadowSize = 1024;
+  private windOpacityScale = 0.72;
+  private keyBindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private readonly textures: ProceduralTextures;
   private readonly chunkManager: ChunkManager;
+  private readonly city: CitySystem;
   private readonly sky: SkyDome;
   private readonly ocean: OceanSurface;
+  private readonly heroRigs: HeroRig[];
+  private readonly heroStates: HeroRuntimeState[];
+  private activeHeroIndex = 0;
   private readonly player: PlayerController;
   private readonly droneManager: DroneManager;
   private readonly combat: CombatSystem;
   private readonly rewind: RewindSystem;
   private readonly phaseRifts: PhaseRiftManager;
+  private readonly signaturePowers: SignaturePowersSystem;
+  private readonly missions: MissionManager;
   private readonly sound: SoundEngine;
+  private readonly missionCallbacks: MissionCallbacks;
+
+  private get activeHero(): HeroSpec {
+    return HERO_ROSTER[this.activeHeroIndex];
+  }
 
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly sunLight: THREE.DirectionalLight;
@@ -199,10 +268,11 @@ export class AethelEngine {
   private dodgeCooldown = 0;
   private lockedDrone: DroneEntity | null = null;
 
-  // Stage 3 dimensional power state
+  // Stage 3 & 4 dimensional power & hero switching state
   private pendingTimeSlow = false;
   private pendingRewind = false;
   private pendingPhaseShift = false;
+  private pendingSignature = false;
   private timeSlowRemaining = 0;
   private timeSlowCooldown = 0;
   private timeSlowBlend = 0;
@@ -211,8 +281,16 @@ export class AethelEngine {
   private phaseBlend = 0;
   private phaseCooldown = 0;
   private phaseFlashTimer = 0;
+  private signatureCooldown = 0;
+  private switchCooldown = 0;
+  private switchFlashTimer = 0;
+  private radialOpen = false;
+  private radialOpenedAtMs = 0;
   private riftBannerText: string | null = null;
   private riftBannerTimer = 0;
+  private worldMapOpen = false;
+  private saveToast: { text: string; isError: boolean } | null = null;
+  private saveToastTimer = 0;
 
   private phase: GamePhase = 'title';
   private rafId = 0;
@@ -299,17 +377,42 @@ export class AethelEngine {
     this.scene.add(this.chunkManager.root);
     this.chunkManager.preloadAround(WORLD_CONFIG.spawnX, WORLD_CONFIG.spawnZ);
 
+    this.city = new CitySystem(this.renderer.capabilities.getMaxAnisotropy());
+    this.scene.add(this.city.root);
+
     this.ocean = new OceanSurface(this.textures);
     this.scene.add(this.ocean.mesh);
 
-    const heroRig = buildHeroModel(ACTIVE_STAGE_HERO, this.textures);
+    // Pre-build all 3 hero rigs once at boot for zero-GC instant switching
+    this.heroRigs = HERO_ROSTER.map((spec) => buildHeroModel(spec, this.textures));
+    this.heroStates = HERO_ROSTER.map((spec) => ({
+      health: spec.stats.maxHealth,
+      energy: spec.stats.maxEnergy,
+      energyRegenDelayTimer: 0,
+      comboStep: 0,
+      blastCooldown: 0,
+      dodgeCooldown: 0,
+      timeSlowCooldown: 0,
+      rewindCooldown: 0,
+      phaseCooldown: 0,
+      signatureCooldown: 0,
+    }));
+    this.activeHeroIndex = 0;
+    this.health = HERO_ROSTER[0].stats.maxHealth;
+    this.energy = HERO_ROSTER[0].stats.maxEnergy;
+
+    for (let i = 0; i < this.heroRigs.length; i++) {
+      this.heroRigs[i].root.visible = i === 0;
+      this.scene.add(this.heroRigs[i].root);
+    }
+
     this.player = new PlayerController(
-      heroRig,
-      ACTIVE_STAGE_HERO,
+      this.heroRigs[0],
+      HERO_ROSTER[0],
       WORLD_CONFIG.spawnX,
       WORLD_CONFIG.spawnZ,
     );
-    this.scene.add(this.player.rig.root);
+    this.player.setCitySystem(this.city);
 
     this.droneManager = new DroneManager();
     this.droneManager.spawnInitialGroups(0, 0);
@@ -324,6 +427,24 @@ export class AethelEngine {
     this.phaseRifts = new PhaseRiftManager();
     this.scene.add(this.phaseRifts.root);
 
+    this.signaturePowers = new SignaturePowersSystem();
+    this.scene.add(this.signaturePowers.root);
+
+    this.missions = new MissionManager();
+    this.scene.add(this.missions.root);
+    this.missionCallbacks = {
+      onBanner: (text) => {
+        this.riftBannerText = text;
+        this.riftBannerTimer = 3.2;
+      },
+      onAudioChime: (isComplete) => {
+        this.sound.playMissionChime(isComplete);
+      },
+      onAutoSave: () => {
+        this.saveGame(true);
+      },
+    };
+
     const windGeo = new THREE.BufferGeometry();
     this.windPositions = new Float32Array(WIND_PARTICLE_COUNT * 3);
     for (let i = 0; i < WIND_PARTICLE_COUNT; i++) {
@@ -334,7 +455,7 @@ export class AethelEngine {
     windGeo.setAttribute('position', new THREE.BufferAttribute(this.windPositions, 3));
     this.windMaterial = new THREE.PointsMaterial({
       map: this.textures.windParticle,
-      size: 1.4,
+      size: 1.55,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -347,11 +468,12 @@ export class AethelEngine {
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.cameraRig.camera));
-      const bloom = new UnrealBloomPass(new THREE.Vector2(width, height), 0.24, 0.55, 0.9);
-      this.composer.addPass(bloom);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.2, 0.5, 0.9);
+      this.composer.addPass(this.bloomPass);
       this.composer.addPass(new OutputPass());
     } else {
       this.composer = null;
+      this.bloomPass = null;
     }
 
     this.sound = new SoundEngine();
@@ -383,6 +505,8 @@ export class AethelEngine {
       }
       this.requestPointerLockSafe();
     } else {
+      this.radialOpen = false;
+      this.worldMapOpen = false;
       this.clearHeldKeys();
       if (document.pointerLockElement === this.renderer.domElement) {
         document.exitPointerLock?.();
@@ -391,18 +515,410 @@ export class AethelEngine {
     this.emitHud();
   }
 
+  public setWorldMapOpen(open: boolean): void {
+    if (this.phase !== 'playing') return;
+    if (this.worldMapOpen === open) return;
+    this.worldMapOpen = open;
+    if (open) {
+      this.radialOpen = false;
+      this.clearHeldKeys();
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    } else {
+      this.requestPointerLockSafe();
+    }
+    this.emitHud();
+  }
+
+  public startMission(missionId: string): void {
+    const spec = MISSIONS.find((m) => m.id === missionId);
+    if (!spec) return;
+    this.sound.unlock();
+    this.worldMapOpen = false;
+    this.radialOpen = false;
+
+    // Position player right at the mission launch overlook if currently far away
+    const currWX = this.chunkManager.originX + this.player.currPos.x;
+    const currWZ = this.chunkManager.originZ + this.player.currPos.z;
+    const dist = Math.hypot(currWX - spec.startX, currWZ - spec.startZ);
+    if (dist > 90 || this.activeRealm !== 'normal') {
+      this.teleportWorldSafe(spec.startX, spec.startY + 2, spec.startZ, 0, 'normal', true);
+    }
+
+    this.missions.startMission(
+      spec.id,
+      this.droneManager,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      this.missionCallbacks,
+      0,
+    );
+    this.requestPointerLockSafe();
+    this.emitHud();
+  }
+
+  public restartMission(): void {
+    const active = this.missions.activeMission;
+    if (!active) return;
+    this.worldMapOpen = false;
+    this.radialOpen = false;
+    this.teleportWorldSafe(active.startX, active.startY + 2, active.startZ, 0, 'normal', true);
+    this.missions.startMission(
+      active.id,
+      this.droneManager,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      this.missionCallbacks,
+      0,
+    );
+    this.requestPointerLockSafe();
+    this.emitHud();
+  }
+
+  public advanceDialogue(): void {
+    this.missions.advanceDialogue();
+    this.emitHud();
+  }
+
+  public skipDialogue(): void {
+    this.missions.skipDialogue();
+    this.emitHud();
+  }
+
+  private showSaveToast(text: string, isError = false): void {
+    this.saveToast = { text, isError };
+    this.saveToastTimer = isError ? 3.8 : 2.5;
+  }
+
+  private teleportWorldSafe(
+    wx: number,
+    wy: number,
+    wz: number,
+    yaw: number,
+    realm: WorldRealm,
+    isFlying: boolean,
+  ): void {
+    this.chunkManager.originX = 0;
+    this.chunkManager.originZ = 0;
+    this.chunkManager.preloadAround(wx, wz);
+
+    const terrainFloor = Math.max(WORLD_CONFIG.seaLevel, getTerrainHeight(wx, wz, 'full'));
+    const safeY = this.city.getSafeClearanceY(wx, Math.max(wy, terrainFloor + 0.5), wz);
+
+    this.player.currPos.set(wx, safeY, wz);
+    this.player.prevPos.copy(this.player.currPos);
+    this.player.renderPos.copy(this.player.currPos);
+    this.player.velocity.set(0, 0, 0);
+    this.player.currYaw = yaw;
+    this.player.prevYaw = yaw;
+    this.player.renderYaw = yaw;
+    this.player.isFlying = isFlying;
+    this.player.isGrounded = !isFlying && safeY <= terrainFloor + 0.8;
+    this.player.rig.root.position.copy(this.player.renderPos);
+    this.player.rig.root.rotation.y = yaw;
+
+    this.activeRealm = realm;
+    this.phaseBlend = realm === 'phase' ? 1 : 0;
+    this.droneManager.setActiveRealm(realm);
+    this.applyRealmVisuals(this.phaseBlend);
+    this.city.setPhaseBlend(this.phaseBlend);
+    this.combat.clearProjectiles();
+    this.rewind.clear();
+    this.signaturePowers.clearAllActive();
+    this.lockedDrone = null;
+    this.activeAction = 'none';
+    this.cameraRig.yaw = yaw;
+    this.cameraRig.snapToPlayer(this.player.renderPos);
+  }
+
+  public saveGame(silent = false): boolean {
+    this.saveCurrentHeroState();
+    const res = writeSave({
+      version: 1,
+      savedAt: new Date().toISOString(),
+      activeHeroIndex: this.activeHeroIndex,
+      heroes: HERO_ROSTER.map((spec, idx) => ({
+        id: spec.id,
+        health: Math.round(this.heroStates[idx].health),
+        energy: Math.round(this.heroStates[idx].energy),
+      })),
+      player: {
+        worldX: this.chunkManager.originX + this.player.currPos.x,
+        worldY: this.player.currPos.y,
+        worldZ: this.chunkManager.originZ + this.player.currPos.z,
+        yaw: this.player.currYaw,
+        isFlying: this.player.isFlying,
+      },
+      realm: this.activeRealm,
+      enemiesDefeated: this.enemiesDefeated,
+      mission: {
+        completedIds: [...this.missions.completedIds],
+        activeMissionId: this.missions.activeMission?.id ?? null,
+        stepIndex: this.missions.stepIndex,
+        checkpointIndex: this.missions.checkpointIndex,
+      },
+    });
+    if (!silent) {
+      this.showSaveToast(res.ok ? 'Game saved to browser.' : res.error ?? 'Save failed.', !res.ok);
+    } else if (res.ok) {
+      this.showSaveToast('Checkpoint auto-saved.', false);
+    }
+    this.emitHud();
+    return res.ok;
+  }
+
+  public loadGame(): boolean {
+    const res = readSave();
+    if (!res.ok || !res.data) {
+      this.showSaveToast(res.error ?? 'Could not load save.', true);
+      this.emitHud();
+      return false;
+    }
+
+    const d = res.data;
+    // Restore hero roster stats
+    for (let i = 0; i < HERO_ROSTER.length; i++) {
+      this.heroStates[i].health = d.heroes[i].health;
+      this.heroStates[i].energy = d.heroes[i].energy;
+      this.heroStates[i].blastCooldown = 0;
+      this.heroStates[i].dodgeCooldown = 0;
+      this.heroStates[i].timeSlowCooldown = 0;
+      this.heroStates[i].rewindCooldown = 0;
+      this.heroStates[i].phaseCooldown = 0;
+      this.heroStates[i].signatureCooldown = 0;
+    }
+
+    // Swap active hero rig cleanly
+    this.heroRigs[this.activeHeroIndex].root.visible = false;
+    this.activeHeroIndex = d.activeHeroIndex;
+    this.heroRigs[this.activeHeroIndex].root.visible = true;
+    this.player.setHero(this.heroRigs[this.activeHeroIndex], HERO_ROSTER[this.activeHeroIndex]);
+    this.loadHeroState(this.activeHeroIndex);
+
+    this.enemiesDefeated = d.enemiesDefeated;
+    this.respawnTimer = 0;
+    this.hurtFlashTimer = 0;
+    this.timeSlowRemaining = 0;
+    this.timeSlowBlend = 0;
+    this.worldMapOpen = false;
+    this.radialOpen = false;
+
+    this.teleportWorldSafe(
+      d.player.worldX,
+      d.player.worldY,
+      d.player.worldZ,
+      d.player.yaw,
+      d.realm,
+      d.player.isFlying,
+    );
+
+    // Restore story mission progress
+    this.missions.clearActiveMissionEntities(this.droneManager);
+    this.missions.completedIds = [...d.mission.completedIds];
+    this.missions.activeMission = null;
+    this.missions.stepIndex = 0;
+    this.missions.checkpointIndex = 0;
+    this.missions.lastCheckpoint = null;
+    if (d.mission.activeMissionId) {
+      this.missions.startMission(
+        d.mission.activeMissionId,
+        this.droneManager,
+        this.chunkManager.originX,
+        this.chunkManager.originZ,
+        {
+          onBanner: this.missionCallbacks.onBanner,
+          onAudioChime: this.missionCallbacks.onAudioChime,
+        },
+        d.mission.stepIndex,
+      );
+    }
+
+    this.showSaveToast('Save loaded.', false);
+    this.emitHud();
+    return true;
+  }
+
+  public setRadialOpen(open: boolean): void {
+    if (this.phase !== 'playing' || this.respawnTimer > 0) return;
+    if (this.radialOpen === open) return;
+    this.radialOpen = open;
+    if (open) {
+      this.radialOpenedAtMs = performance.now();
+      this.blastHeld = false;
+      this.blastCharging = false;
+      this.blastChargeRatio = 0;
+      this.isDragging = false;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    } else {
+      this.requestPointerLockSafe();
+    }
+    this.emitHud();
+  }
+
+  public selectHeroFromWheel(index: number): void {
+    this.radialOpen = false;
+    this.switchToHero(index);
+    this.requestPointerLockSafe();
+  }
+
+  private saveCurrentHeroState(): void {
+    const s = this.heroStates[this.activeHeroIndex];
+    s.health = this.health;
+    s.energy = this.energy;
+    s.energyRegenDelayTimer = this.energyRegenDelayTimer;
+    s.comboStep = this.comboStep;
+    s.blastCooldown = this.blastCooldown;
+    s.dodgeCooldown = this.dodgeCooldown;
+    s.timeSlowCooldown = this.timeSlowCooldown;
+    s.rewindCooldown = this.rewindCooldown;
+    s.phaseCooldown = this.phaseCooldown;
+    s.signatureCooldown = this.signatureCooldown;
+  }
+
+  private loadHeroState(index: number): void {
+    const s = this.heroStates[index];
+    this.health = s.health;
+    this.energy = s.energy;
+    this.energyRegenDelayTimer = s.energyRegenDelayTimer;
+    this.comboStep = s.comboStep;
+    this.blastCooldown = s.blastCooldown;
+    this.dodgeCooldown = s.dodgeCooldown;
+    this.timeSlowCooldown = s.timeSlowCooldown;
+    this.rewindCooldown = s.rewindCooldown;
+    this.phaseCooldown = s.phaseCooldown;
+    this.signatureCooldown = s.signatureCooldown;
+  }
+
+  /**
+   * Switches active hero while enforcing state-safety rules:
+   * - Rewind buffer is cleared on switch so it never restores the wrong hero or duplicates state.
+   * - Phase Realm is shared across heroes, with safe terrain clearance for the incoming hero.
+   * - Time Slow persists across switches so heroes can combo powers.
+   * - Active signature effects (Echo/Gravity/Probability) clear cleanly when switching away.
+   */
+  public switchToHero(index: number): void {
+    if (this.phase !== 'playing' || this.respawnTimer > 0) return;
+    if (index < 0 || index >= HERO_ROSTER.length) return;
+    if (index === this.activeHeroIndex) return;
+    if (this.switchCooldown > 0) return;
+
+    this.saveCurrentHeroState();
+
+    // Enforce rewind & signature safety on hero swap
+    this.rewind.clear();
+    this.signaturePowers.clearAllActive();
+
+    // Clear mid-swing or charging state cleanly
+    this.activeAction = 'none';
+    this.actionTimer = 0;
+    this.actionDuration = 0;
+    this.meleeQueued = false;
+    this.blastHeld = false;
+    this.blastCharging = false;
+    this.blastHoldTime = 0;
+    this.blastChargeRatio = 0;
+    this.chargeSoundPlayed = false;
+    this.lockedDrone = null;
+
+    // Swap visible rig & controller spec
+    this.heroRigs[this.activeHeroIndex].root.visible = false;
+    this.activeHeroIndex = index;
+    const nextSpec = HERO_ROSTER[index];
+    const nextRig = this.heroRigs[index];
+    nextRig.root.visible = true;
+    this.player.setHero(nextRig, nextSpec);
+    this.loadHeroState(index);
+
+    // Guarantee safe terrain & building roof clearance in the shared Phase/Normal realm
+    const wx = this.chunkManager.originX + this.player.currPos.x;
+    const wz = this.chunkManager.originZ + this.player.currPos.z;
+    const terrainFloor =
+      Math.max(WORLD_CONFIG.seaLevel, getTerrainHeight(wx, wz, 'full')) +
+      (this.player.isGrounded ? 0 : POWERS_CONFIG.phaseShift.safeFloorClearance);
+    const minSafeY = this.city.getSafeClearanceY(
+      wx,
+      Math.max(this.player.currPos.y, terrainFloor),
+      wz,
+    );
+    if (this.player.currPos.y < minSafeY) {
+      this.player.currPos.y = minSafeY;
+      this.player.prevPos.y = minSafeY;
+      this.player.renderPos.y = minSafeY;
+      this.player.velocity.y = Math.max(0, this.player.velocity.y);
+    }
+
+    this.switchCooldown = POWERS_CONFIG.switching.cooldownSec;
+    this.switchFlashTimer = POWERS_CONFIG.switching.transitionSec;
+    this.missions.onHeroSwitched(this.droneManager, this.missionCallbacks);
+    this.sound.playHeroSwitch();
+    this.combat.spawnShockwave(
+      this.player.renderPos,
+      nextSpec.colors.accentEmissive,
+      8.5,
+      this.cameraRig.camera.position,
+      true,
+    );
+    this.combat.spawnBurst(this.player.renderPos, nextSpec.colors.accentEmissive, 20, 14, 0.45);
+    this.cameraRig.addShake(0.2);
+    this.emitHud();
+  }
+
   public respawnNow(): void {
     this.resetToSpawn(true);
   }
 
   public resetToSpawn(fromRespawn = false): void {
+    // During an active mission with a checkpoint, respawn safely at the checkpoint instead of spawn ridge!
+    if (fromRespawn && this.missions.activeMission && this.missions.lastCheckpoint) {
+      const cp = this.missions.loadFromCheckpoint(
+        this.droneManager,
+        this.chunkManager.originX,
+        this.chunkManager.originZ,
+        this.missionCallbacks,
+      );
+      if (cp) {
+        this.respawnTimer = 0;
+        this.hurtFlashTimer = 0;
+        this.invulnTimer = 1.2;
+        for (let i = 0; i < HERO_ROSTER.length; i++) {
+          this.heroStates[i].health = HERO_ROSTER[i].stats.maxHealth;
+          this.heroStates[i].energy = HERO_ROSTER[i].stats.maxEnergy;
+        }
+        this.loadHeroState(this.activeHeroIndex);
+        this.teleportWorldSafe(cp.x, cp.y + 1, cp.z, this.player.currYaw, cp.realm, false);
+        this.sound.playRespawn();
+        this.showSaveToast(`Restored checkpoint: ${cp.label}`, false);
+        this.emitHud();
+        return;
+      }
+    }
+
     this.chunkManager.originX = 0;
     this.chunkManager.originZ = 0;
     this.physicsAccum = 0;
     this.hitstopTimer = 0;
     this.respawnTimer = 0;
-    this.health = COMBAT_CONFIG.player.maxHealth;
-    this.energy = COMBAT_CONFIG.player.maxEnergy;
+    this.radialOpen = false;
+    this.worldMapOpen = false;
+
+    for (let i = 0; i < HERO_ROSTER.length; i++) {
+      const spec = HERO_ROSTER[i];
+      const s = this.heroStates[i];
+      s.health = spec.stats.maxHealth;
+      s.energy = spec.stats.maxEnergy;
+      s.energyRegenDelayTimer = 0;
+      s.comboStep = 0;
+      s.blastCooldown = 0;
+      s.dodgeCooldown = 0;
+      s.timeSlowCooldown = 0;
+      s.rewindCooldown = 0;
+      s.phaseCooldown = 0;
+      s.signatureCooldown = 0;
+    }
+    this.loadHeroState(this.activeHeroIndex);
     this.hurtFlashTimer = 0;
     this.invulnTimer = 0.8;
     this.activeAction = 'none';
@@ -416,16 +932,17 @@ export class AethelEngine {
     this.lockedDrone = null;
 
     this.timeSlowRemaining = 0;
-    this.timeSlowCooldown = 0;
     this.timeSlowBlend = 0;
-    this.rewindCooldown = 0;
     this.activeRealm = 'normal';
     this.phaseBlend = 0;
-    this.phaseCooldown = 0;
     this.phaseFlashTimer = 0;
+    this.switchCooldown = 0;
+    this.switchFlashTimer = 0;
     this.riftBannerText = null;
     this.riftBannerTimer = 0;
     this.rewind.clear();
+    this.signaturePowers.clearAllActive();
+    this.signaturePowers.clearEchoHistory();
     this.droneManager.setActiveRealm('normal');
     this.applyRealmVisuals(0);
 
@@ -438,7 +955,13 @@ export class AethelEngine {
     this.cameraRig.snapToPlayer(this.player.renderPos);
     if (fromRespawn) {
       this.sound.playRespawn();
-      this.combat.spawnBurst(this.player.renderPos, 0x4fd2ff, 22, 12, 0.55);
+      this.combat.spawnBurst(
+        this.player.renderPos,
+        this.activeHero.colors.accentEmissive,
+        22,
+        12,
+        0.55,
+      );
     }
     this.emitHud();
   }
@@ -472,6 +995,7 @@ export class AethelEngine {
     this.pendingTimeSlow = false;
     this.pendingRewind = false;
     this.pendingPhaseShift = false;
+    this.pendingSignature = false;
     this.blastHeld = false;
     this.blastCharging = false;
     this.blastHoldTime = 0;
@@ -494,6 +1018,14 @@ export class AethelEngine {
 
     if (code === 'Escape') {
       e.preventDefault();
+      if (this.worldMapOpen) {
+        this.setWorldMapOpen(false);
+        return;
+      }
+      if (this.radialOpen) {
+        this.setRadialOpen(false);
+        return;
+      }
       this.callbacks.onPauseRequest();
       return;
     }
@@ -506,26 +1038,63 @@ export class AethelEngine {
       code === 'ArrowUp' ||
       code === 'ArrowDown' ||
       code === 'ArrowLeft' ||
-      code === 'ArrowRight'
+      code === 'ArrowRight' ||
+      code === 'F1' ||
+      code === 'F2' ||
+      code === 'F3' ||
+      code === 'F5' ||
+      code === 'F9' ||
+      code === 'KeyM'
     ) {
       e.preventDefault();
     }
 
     if (!this.heldKeys.has(code)) {
-      if (code === 'Space') this.pendingJump = true;
-      if (code === 'KeyF') this.pendingFlightToggle = true;
-      if (code === 'KeyZ') {
-        this.walkMode = !this.walkMode;
-        this.emitHud();
+      const b = this.keyBindings;
+      if (code === b.worldMap) {
+        e.preventDefault();
+        this.setWorldMapOpen(!this.worldMapOpen);
+      } else if (code === b.quickSave) {
+        e.preventDefault();
+        this.saveGame(false);
+      } else if (code === b.quickLoad) {
+        e.preventDefault();
+        this.loadGame();
+      } else if (this.missions.hasDialogue() && code === 'Enter') {
+        e.preventDefault();
+        this.advanceDialogue();
+      } else if (this.missions.hasDialogue() && code === 'KeyX') {
+        this.skipDialogue();
+      } else if (this.worldMapOpen) {
+        // Ignore movement/combat keys while inspecting World Map
+      } else if (code === 'F1') {
+        this.radialOpen = false;
+        this.switchToHero(0);
+      } else if (code === 'F2') {
+        this.radialOpen = false;
+        this.switchToHero(1);
+      } else if (code === 'F3') {
+        this.radialOpen = false;
+        this.switchToHero(2);
+      } else if (code === b.heroWheel) {
+        this.setRadialOpen(!this.radialOpen);
+      } else if (!this.radialOpen) {
+        if (code === b.jump) this.pendingJump = true;
+        if (code === b.flightToggle) this.pendingFlightToggle = true;
+        if (code === b.walkToggle) {
+          this.walkMode = !this.walkMode;
+          this.emitHud();
+        }
+        if (code === b.melee) this.pendingMelee = true;
+        if (code === b.blast || code === 'KeyK') this.beginBlastHold();
+        if (code === b.dodge || code === 'AltLeft') this.pendingDodge = true;
+        if (code === b.lockOn || code === 'KeyT') this.pendingLockToggle = true;
+        if (code === 'KeyB') this.pendingSpawnDrones = true;
+        if (code === b.timeSlow) this.pendingTimeSlow = true;
+        if (code === b.rewind) this.pendingRewind = true;
+        if (code === b.phaseShift) this.pendingPhaseShift = true;
+        if (code === b.signature) this.pendingSignature = true;
       }
-      if (code === 'KeyJ') this.pendingMelee = true;
-      if (code === 'KeyE' || code === 'KeyK') this.beginBlastHold();
-      if (code === 'KeyQ' || code === 'AltLeft') this.pendingDodge = true;
-      if (code === 'Tab' || code === 'KeyT') this.pendingLockToggle = true;
-      if (code === 'KeyB') this.pendingSpawnDrones = true;
-      if (code === POWERS_CONFIG.timeSlow.keyCode) this.pendingTimeSlow = true;
-      if (code === POWERS_CONFIG.rewind.keyCode) this.pendingRewind = true;
-      if (code === POWERS_CONFIG.phaseShift.keyCode) this.pendingPhaseShift = true;
     }
     this.heldKeys.add(code);
   };
@@ -533,8 +1102,16 @@ export class AethelEngine {
   private handleKeyUp = (e: KeyboardEvent): void => {
     const code = e.code;
     this.heldKeys.delete(code);
-    if (code === 'KeyE' || code === 'KeyK') {
+    if (code === this.keyBindings.blast || code === 'KeyK') {
       this.releaseBlastHold();
+    }
+    // Hold-and-release hero wheel key closes smoothly; a quick tap leaves it open for clicking
+    if (
+      code === this.keyBindings.heroWheel &&
+      this.radialOpen &&
+      performance.now() - this.radialOpenedAtMs > 260
+    ) {
+      this.setRadialOpen(false);
     }
   };
 
@@ -543,7 +1120,7 @@ export class AethelEngine {
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.radialOpen || this.worldMapOpen) return;
     this.sound.unlock();
     if (e.button === 1) {
       e.preventDefault();
@@ -570,7 +1147,12 @@ export class AethelEngine {
     if (e.button === 2) {
       this.releaseBlastHold();
     }
-    if (this.phase === 'playing' && !this.pointerLocked && this.pointerDownButton === 0) {
+    if (
+      this.phase === 'playing' &&
+      !this.radialOpen &&
+      !this.pointerLocked &&
+      this.pointerDownButton === 0
+    ) {
       const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
       if (moved < 10) {
         this.pendingMelee = true;
@@ -582,7 +1164,7 @@ export class AethelEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.radialOpen || this.worldMapOpen) return;
     if (this.pointerLocked) {
       this.cameraRig.rotate(e.movementX, e.movementY);
     } else if (this.isDragging) {
@@ -595,7 +1177,7 @@ export class AethelEngine {
   };
 
   private handleWheel = (e: WheelEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.radialOpen || this.worldMapOpen) return;
     e.preventDefault();
     this.cameraRig.zoom(e.deltaY);
   };
@@ -752,7 +1334,7 @@ export class AethelEngine {
   }
 
   private startMeleeStep(stepIdx: number): void {
-    const step = COMBAT_CONFIG.melee.steps[stepIdx];
+    const step = this.activeHero.meleeCombo[stepIdx];
     if (step.energyCost > 0 && !this.spendEnergy(step.energyCost)) {
       return;
     }
@@ -769,9 +1351,10 @@ export class AethelEngine {
     const aimDir = this.getAimDirection(_tmpVec);
     const attackYaw = Math.atan2(-aimDir.x, -aimDir.z);
     this.player.currYaw = attackYaw;
-    const lunge = this.player.isFlying
+    const baseLunge = this.player.isFlying
       ? COMBAT_CONFIG.melee.flightLungeSpeed
       : COMBAT_CONFIG.melee.groundLungeSpeed;
+    const lunge = baseLunge * this.activeHero.movement.lungeScale;
     this.player.velocity.x = aimDir.x * lunge;
     this.player.velocity.z = aimDir.z * lunge;
     if (this.player.isFlying) {
@@ -787,10 +1370,24 @@ export class AethelEngine {
       tiltZ,
     );
     this.sound.playMeleeSwing(stepIdx);
+
+    if (this.activeHero.id === 'meridian') {
+      this.signaturePowers.recordEchoAttack(
+        this.elapsedSec,
+        this.chunkManager.originX + this.player.currPos.x,
+        this.player.currPos.y,
+        this.chunkManager.originZ + this.player.currPos.z,
+        attackYaw,
+        'melee',
+        stepIdx,
+        aimDir,
+        0,
+      );
+    }
   }
 
   private executeMeleeHitCheck(): void {
-    const step = COMBAT_CONFIG.melee.steps[this.comboStep];
+    const step = this.activeHero.meleeCombo[this.comboStep];
     const radius = this.player.isFlying
       ? COMBAT_CONFIG.melee.hitRadiusFlight
       : COMBAT_CONFIG.melee.hitRadiusGround;
@@ -895,7 +1492,7 @@ export class AethelEngine {
     const isCharged = clamped > 0.35;
     this.combat.spawnBurst(
       muzzle,
-      isCharged ? cfg.chargedColor : cfg.color,
+      isCharged ? cfg.chargedColor : this.activeHero.colors.accentEmissive,
       isCharged ? 16 : 8,
       isCharged ? 14 : 9,
       isCharged ? 0.32 : 0.2,
@@ -903,13 +1500,27 @@ export class AethelEngine {
     if (isCharged) {
       this.combat.spawnShockwave(
         muzzle,
-        cfg.chargedColor,
+        this.activeHero.colors.accentEmissive,
         2.2 + clamped * 2.2,
         this.cameraRig.camera.position,
       );
     }
     this.cameraRig.addShake(isCharged ? 0.22 : 0.08);
     this.sound.playEnergyBlast(clamped);
+
+    if (this.activeHero.id === 'meridian') {
+      this.signaturePowers.recordEchoAttack(
+        this.elapsedSec,
+        this.chunkManager.originX + this.player.currPos.x,
+        this.player.currPos.y,
+        this.chunkManager.originZ + this.player.currPos.z,
+        this.player.currYaw,
+        'blast',
+        0,
+        dir,
+        clamped,
+      );
+    }
   }
 
   private tryDodge(): void {
@@ -953,6 +1564,7 @@ export class AethelEngine {
     if (!this.spendEnergy(cfg.energyCost)) return;
     this.timeSlowRemaining = cfg.durationSec;
     this.timeSlowCooldown = cfg.cooldownSec;
+    this.missions.onTimePowerUsed(this.droneManager, this.missionCallbacks);
     this.sound.playTimeSlow(true);
     this.combat.spawnShockwave(this.player.renderPos, 0x67e8f9, 10.5, this.cameraRig.camera.position, true);
     this.cameraRig.addShake(0.18);
@@ -965,6 +1577,7 @@ export class AethelEngine {
     if (!this.spendEnergy(cfg.energyCost)) return;
     if (!this.rewind.startRewind()) return;
     this.rewindCooldown = cfg.cooldownSec;
+    this.missions.onTimePowerUsed(this.droneManager, this.missionCallbacks);
     this.activeAction = 'none';
     this.meleeQueued = false;
     this.blastHeld = false;
@@ -989,12 +1602,13 @@ export class AethelEngine {
     this.combat.clearProjectiles();
     this.droneManager.setActiveRealm(nextRealm);
 
-    // Guarantee safe terrain clearance when shifting realms (never inside terrain)
+    // Guarantee safe terrain & building roof clearance when shifting realms
     const wx = this.chunkManager.originX + this.player.currPos.x;
     const wz = this.chunkManager.originZ + this.player.currPos.z;
-    const minSafeY =
+    const terrainFloor =
       Math.max(WORLD_CONFIG.seaLevel, getTerrainHeight(wx, wz, 'full')) +
       (this.player.isGrounded ? 0 : cfg.safeFloorClearance);
+    const minSafeY = this.city.getSafeClearanceY(wx, Math.max(this.player.currPos.y, terrainFloor), wz);
     if (this.player.currPos.y < minSafeY) {
       this.player.currPos.y = minSafeY;
       this.player.prevPos.y = minSafeY;
@@ -1021,6 +1635,140 @@ export class AethelEngine {
     this.emitHud();
   }
 
+  private tryActivateSignature(): void {
+    if (this.rewind.isRewinding || this.respawnTimer > 0) return;
+    const hero = this.activeHero;
+
+    if (hero.signatureDimension === 'echo') {
+      const cfg = POWERS_CONFIG.echo;
+      if (this.signatureCooldown > 0) return;
+      if (!this.spendEnergy(cfg.energyCost)) return;
+      this.signatureCooldown = cfg.cooldownSec;
+      this.signaturePowers.triggerEcho(
+        this.elapsedSec,
+        this.chunkManager.originX + this.player.currPos.x,
+        this.player.currPos.y,
+        this.chunkManager.originZ + this.player.currPos.z,
+        this.player.currYaw,
+      );
+      this.sound.playEchoSummon();
+      this.combat.spawnShockwave(
+        this.player.renderPos,
+        cfg.color,
+        9.5,
+        this.cameraRig.camera.position,
+        true,
+      );
+      this.cameraRig.addShake(0.18);
+      this.emitHud();
+      return;
+    }
+
+    if (hero.signatureDimension === 'gravity') {
+      const cfg = POWERS_CONFIG.gravity;
+      if (this.signatureCooldown > 0) return;
+      if (!this.spendEnergy(cfg.energyCost)) return;
+      const res = this.signaturePowers.triggerGravity(
+        this.player.currPos,
+        this.cameraRig.yaw,
+        this.chunkManager.originX,
+        this.chunkManager.originZ,
+        this.droneManager,
+        (localCenter, mode, hits, kills) => {
+          const isSlam = mode === 'slam';
+          const color =
+            mode === 'pull' ? cfg.colorPull : mode === 'lift' ? cfg.colorLift : cfg.colorSlam;
+          this.sound.playGravityPulse(isSlam);
+          this.combat.spawnShockwave(
+            localCenter,
+            color,
+            isSlam ? cfg.slamRadius * 0.65 : cfg.radius * 0.5,
+            this.cameraRig.camera.position,
+            true,
+          );
+          this.combat.spawnBurst(localCenter, color, isSlam ? 34 : 20, isSlam ? 26 : 16, 0.52);
+          if (hits > 0) {
+            this.enemiesDefeated += kills;
+            if (this.lockedDrone && !this.lockedDrone.alive) this.lockedDrone = null;
+            this.hitstopTimer = (isSlam ? 78 : 34) / 1000;
+            if (kills > 0) this.sound.playDroneExplode();
+          }
+          this.cameraRig.addShake(isSlam ? 0.55 : 0.24);
+        },
+      );
+      this.signatureCooldown = res.nextCooldown;
+      this.emitHud();
+      return;
+    }
+
+    if (hero.signatureDimension === 'probability') {
+      const cfg = POWERS_CONFIG.probability;
+      if (this.signaturePowers.probabilityActive) {
+        const chosen = this.signaturePowers.collapseProbability();
+        if (!chosen) return;
+        this.signatureCooldown = cfg.cooldownSec;
+        const lx = chosen.worldX - this.chunkManager.originX;
+        const lz = chosen.worldZ - this.chunkManager.originZ;
+        this.combat.spawnBurst(this.player.renderPos, cfg.color, 16, 12, 0.35);
+        this.player.currPos.set(lx, chosen.worldY, lz);
+        this.player.prevPos.copy(this.player.currPos);
+        this.player.renderPos.copy(this.player.currPos);
+        this.player.velocity.multiplyScalar(0.25);
+        this.invulnTimer = Math.max(this.invulnTimer, 0.55);
+        this.sound.playProbability(true);
+        this.combat.spawnShockwave(
+          this.player.renderPos,
+          cfg.color,
+          9.5,
+          this.cameraRig.camera.position,
+          true,
+        );
+        this.combat.spawnBurst(this.player.renderPos, cfg.selectedColor, 22, 16, 0.42);
+        this.cameraRig.addShake(0.28);
+
+        if (chosen.isStrike) {
+          let kills = 0;
+          let hits = 0;
+          const knockDir = _tmpVec;
+          for (let i = 0; i < this.droneManager.drones.length; i++) {
+            const d = this.droneManager.drones[i];
+            if (!d.alive || d.realm !== this.activeRealm) continue;
+            if (d.localPos.distanceTo(this.player.currPos) <= cfg.strikeRadius) {
+              knockDir.subVectors(d.localPos, this.player.currPos).normalize();
+              const k = this.droneManager.damageDrone(d, cfg.strikeDamage, knockDir, 28);
+              hits++;
+              if (k) {
+                kills++;
+                if (this.lockedDrone?.id === d.id) this.lockedDrone = null;
+              }
+              this.combat.spawnBurst(d.localPos, cfg.color, 20, 18, 0.45);
+            }
+          }
+          if (hits > 0) {
+            this.enemiesDefeated += kills;
+            this.hitstopTimer = (kills > 0 ? 75 : 44) / 1000;
+            this.sound.playMeleeHit(2);
+            if (kills > 0) this.sound.playDroneExplode();
+          }
+        }
+        this.emitHud();
+      } else {
+        if (this.signatureCooldown > 0) return;
+        if (!this.spendEnergy(cfg.energyCost)) return;
+        this.signaturePowers.placeProbabilityMarkers(
+          this.player.currPos,
+          this.cameraRig.yaw,
+          this.chunkManager.originX,
+          this.chunkManager.originZ,
+          this.droneManager,
+          this.lockedDrone,
+        );
+        this.sound.playProbability(false);
+        this.emitHud();
+      }
+    }
+  }
+
   private applyRealmVisuals(blend: number): void {
     const pN = POWERS_CONFIG.phaseShift.normalPalette;
     const pP = POWERS_CONFIG.phaseShift.phasePalette;
@@ -1032,6 +1780,9 @@ export class AethelEngine {
     const gCol = lerpCol(pN.ground, pP.ground).getHex();
     const sCol = lerpCol(pN.sun, pP.sun).getHex();
     this.sky.setPalette(zCol, hCol, gCol, sCol);
+    this.sky.setPhaseBlend(blend);
+    this.ocean.setPhaseBlend(blend);
+    this.windMaterial.color.copy(lerpCol(0xffffff, 0xc4b5fd));
 
     const fogCol = lerpCol(pN.fogColor, pP.fogColor);
     (this.scene.background as THREE.Color).copy(fogCol);
@@ -1044,6 +1795,37 @@ export class AethelEngine {
     this.sunLight.color.copy(lerpCol(pN.sunLight, pP.sunLight));
     this.sunLight.intensity = THREE.MathUtils.lerp(pN.sunIntensity, pP.sunIntensity, blend);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(pN.exposure, pP.exposure, blend);
+  }
+
+  public applySettings(settings: GameSettings): void {
+    this.keyBindings = { ...settings.bindings };
+    this.sound.setVolume(settings.volume);
+    this.sound.setMuted(settings.muted);
+
+    const cfg = GRAPHICS_PRESET_INFO[settings.graphicsPreset];
+    this.windOpacityScale = cfg.windParticleOpacity;
+    this.bloomEnabled = cfg.bloom && !this.isSoftwareGl;
+
+    if (!this.isSoftwareGl) {
+      const pr = Math.min(window.devicePixelRatio, cfg.maxPixelRatio);
+      this.renderer.setPixelRatio(pr);
+      this.composer?.setPixelRatio(pr);
+      this.renderer.shadowMap.enabled = cfg.shadows;
+      this.sunLight.castShadow = cfg.shadows;
+      if (this.currentShadowSize !== cfg.shadowMapSize) {
+        this.currentShadowSize = cfg.shadowMapSize;
+        this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+      }
+      if (this.bloomPass) {
+        this.bloomPass.strength = cfg.bloomStrength;
+        this.bloomPass.radius = cfg.bloomRadius;
+        this.bloomPass.threshold = cfg.bloomThreshold;
+      }
+      this.ocean.setQuality(settings.graphicsPreset === 'high');
+    }
+    this.emitHud();
   }
 
   private handlePlayerDamaged(damage: number, knockDir: THREE.Vector3, knockSpeed: number): void {
@@ -1083,7 +1865,23 @@ export class AethelEngine {
     this.timeSlowCooldown = Math.max(0, this.timeSlowCooldown - dt);
     this.rewindCooldown = Math.max(0, this.rewindCooldown - dt);
     this.phaseCooldown = Math.max(0, this.phaseCooldown - dt);
+    this.signatureCooldown = Math.max(0, this.signatureCooldown - dt);
+    this.switchCooldown = Math.max(0, this.switchCooldown - dt);
+    this.switchFlashTimer = Math.max(0, this.switchFlashTimer - dt);
     this.phaseFlashTimer = Math.max(0, this.phaseFlashTimer - dt);
+
+    // Tick background cooldowns on inactive heroes so switching feels responsive
+    for (let i = 0; i < this.heroStates.length; i++) {
+      if (i === this.activeHeroIndex) continue;
+      const s = this.heroStates[i];
+      s.blastCooldown = Math.max(0, s.blastCooldown - dt);
+      s.dodgeCooldown = Math.max(0, s.dodgeCooldown - dt);
+      s.timeSlowCooldown = Math.max(0, s.timeSlowCooldown - dt);
+      s.rewindCooldown = Math.max(0, s.rewindCooldown - dt);
+      s.phaseCooldown = Math.max(0, s.phaseCooldown - dt);
+      s.signatureCooldown = Math.max(0, s.signatureCooldown - dt);
+    }
+
     if (this.riftBannerTimer > 0) {
       this.riftBannerTimer = Math.max(0, this.riftBannerTimer - dt);
       if (this.riftBannerTimer <= 0) this.riftBannerText = null;
@@ -1108,11 +1906,16 @@ export class AethelEngine {
       this.pendingPhaseShift = false;
       this.tryActivatePhaseShift();
     }
+    if (this.pendingSignature) {
+      this.pendingSignature = false;
+      this.tryActivateSignature();
+    }
 
     if (this.energyRegenDelayTimer > 0) {
       this.energyRegenDelayTimer = Math.max(0, this.energyRegenDelayTimer - dt);
     } else {
-      this.energy = Math.min(pCfg.maxEnergy, this.energy + pCfg.energyRegenPerSec * dt);
+      const hStats = this.activeHero.stats;
+      this.energy = Math.min(hStats.maxEnergy, this.energy + hStats.energyRegenPerSec * dt);
     }
 
     if (this.pendingLockToggle) {
@@ -1178,7 +1981,10 @@ export class AethelEngine {
     if (this.pendingMelee) {
       this.pendingMelee = false;
       if (this.activeAction === 'none') {
-        const nextStep = this.comboResetTimer > 0 ? (this.comboStep + 1) % 3 : 0;
+        const nextStep =
+          this.comboResetTimer > 0
+            ? (this.comboStep + 1) % this.activeHero.meleeCombo.length
+            : 0;
         this.startMeleeStep(nextStep);
       } else if (this.activeAction === 'melee') {
         this.meleeQueued = true;
@@ -1193,7 +1999,7 @@ export class AethelEngine {
     if (this.activeAction !== 'none') {
       this.actionTimer -= dt;
       if (this.activeAction === 'melee' && !this.meleeHitExecuted) {
-        const step = COMBAT_CONFIG.melee.steps[this.comboStep];
+        const step = this.activeHero.meleeCombo[this.comboStep];
         const elapsedAction = this.actionDuration - this.actionTimer;
         if (elapsedAction >= step.hitTime) {
           this.meleeHitExecuted = true;
@@ -1203,7 +2009,7 @@ export class AethelEngine {
 
       if (this.actionTimer <= 0) {
         if (this.activeAction === 'melee' && this.meleeQueued) {
-          this.startMeleeStep((this.comboStep + 1) % 3);
+          this.startMeleeStep((this.comboStep + 1) % this.activeHero.meleeCombo.length);
         } else {
           this.activeAction = 'none';
           this.meleeQueued = false;
@@ -1214,13 +2020,14 @@ export class AethelEngine {
 
   private updateInputSnapshot(): void {
     const h = this.heldKeys;
-    this.inputState.forward = h.has('KeyW') || h.has('ArrowUp');
-    this.inputState.backward = h.has('KeyS') || h.has('ArrowDown');
-    this.inputState.left = h.has('KeyA') || h.has('ArrowLeft');
-    this.inputState.right = h.has('KeyD') || h.has('ArrowRight');
-    this.inputState.jump = h.has('Space');
-    this.inputState.descend = h.has('KeyC') || h.has('ControlLeft') || h.has('ControlRight');
-    this.inputState.sprint = h.has('ShiftLeft') || h.has('ShiftRight');
+    const b = this.keyBindings;
+    this.inputState.forward = h.has(b.forward) || h.has('ArrowUp');
+    this.inputState.backward = h.has(b.backward) || h.has('ArrowDown');
+    this.inputState.left = h.has(b.left) || h.has('ArrowLeft');
+    this.inputState.right = h.has(b.right) || h.has('ArrowRight');
+    this.inputState.jump = h.has(b.jump);
+    this.inputState.descend = h.has(b.descend) || h.has('ControlLeft') || h.has('ControlRight');
+    this.inputState.sprint = h.has(b.sprint) || h.has('ShiftRight');
     this.inputState.walkMode = this.walkMode;
     this.inputState.justJumped = this.pendingJump;
     this.inputState.justToggledFlight = this.pendingFlightToggle;
@@ -1236,6 +2043,7 @@ export class AethelEngine {
       const shiftZ = Math.round(pz / 512) * 512;
       if (shiftX !== 0 || shiftZ !== 0) {
         this.chunkManager.applyOriginShift(shiftX, shiftZ);
+        this.city.applyOriginShift(shiftX, shiftZ);
         this.player.applyOriginShift(shiftX, shiftZ);
         this.cameraRig.applyOriginShift(shiftX, shiftZ);
         this.droneManager.applyOriginShift(shiftX, shiftZ);
@@ -1247,7 +2055,7 @@ export class AethelEngine {
   }
 
   private updateSunPosition(): void {
-    const texelWorld = (this.shadowSpan * 2) / 2048;
+    const texelWorld = (this.shadowSpan * 2) / Math.max(256, this.currentShadowSize);
     const snapX = Math.round(this.player.renderPos.x / texelWorld) * texelWorld;
     const snapZ = Math.round(this.player.renderPos.z / texelWorld) * texelWorld;
     this.sunLight.target.position.set(snapX, this.player.renderPos.y, snapZ);
@@ -1263,7 +2071,7 @@ export class AethelEngine {
     const speed = this.telemetry.speedMs;
     const show = (this.player.isFlying && speed > 18) || (this.player.isDiving && speed > 15);
     const targetOpacity = show
-      ? THREE.MathUtils.clamp((speed - 15) / 110, 0.16, 0.72)
+      ? THREE.MathUtils.clamp((speed - 15) / 110, 0.16, this.windOpacityScale)
       : 0;
     this.windMaterial.opacity = THREE.MathUtils.damp(this.windMaterial.opacity, targetOpacity, 6, dt);
     this.windPoints.visible = this.windMaterial.opacity > 0.02;
@@ -1297,8 +2105,138 @@ export class AethelEngine {
   private emitHud(): void {
     const wx = this.telemetry.worldX;
     const wz = this.telemetry.worldZ;
+    const activeHero = this.activeHero;
+    const accentHex = `#${activeHero.colors.accentEmissive.toString(16).padStart(6, '0')}`;
+
+    this.saveCurrentHeroState();
+    const roster: HeroRosterHudItem[] = HERO_ROSTER.map((spec, idx) => {
+      const s = this.heroStates[idx];
+      const sig = spec.powers.find((p) => p.dimension === spec.signatureDimension);
+      return {
+        id: spec.id,
+        codename: spec.codename,
+        role: spec.role,
+        hotkey: spec.hotkey,
+        accentHex: `#${spec.colors.accentEmissive.toString(16).padStart(6, '0')}`,
+        health: Math.round(s.health),
+        maxHealth: spec.stats.maxHealth,
+        energy: Math.round(s.energy),
+        maxEnergy: spec.stats.maxEnergy,
+        signatureName: sig?.name ?? '',
+        active: idx === this.activeHeroIndex,
+      };
+    });
+
+    const powers: PowerHudState[] = activeHero.powers.map((spec) => {
+      if (spec.dimension === 'time-slow') {
+        return {
+          id: spec.id,
+          name: spec.name,
+          icon: spec.icon,
+          keyLabel: spec.keyLabel,
+          energyCost: spec.energyCost,
+          cooldownRemaining: this.timeSlowCooldown,
+          cooldownMax: spec.cooldownSec,
+          active: this.timeSlowRemaining > 0,
+          ready:
+            this.timeSlowCooldown <= 0 &&
+            this.timeSlowRemaining <= 0 &&
+            this.energy >= spec.energyCost,
+          statusText:
+            this.timeSlowRemaining > 0 ? `${this.timeSlowRemaining.toFixed(1)}s` : undefined,
+        };
+      }
+      if (spec.dimension === 'time-rewind') {
+        return {
+          id: spec.id,
+          name: spec.name,
+          icon: spec.icon,
+          keyLabel: spec.keyLabel,
+          energyCost: spec.energyCost,
+          cooldownRemaining: this.rewindCooldown,
+          cooldownMax: spec.cooldownSec,
+          active: this.rewind.isRewinding,
+          ready:
+            this.rewindCooldown <= 0 &&
+            this.rewind.canRewind() &&
+            this.energy >= spec.energyCost,
+          statusText: this.rewind.isRewinding
+            ? 'REW'
+            : `${this.rewind.getBufferedSeconds().toFixed(0)}s`,
+        };
+      }
+      if (spec.dimension === 'phase') {
+        return {
+          id: spec.id,
+          name: spec.name,
+          icon: spec.icon,
+          keyLabel: spec.keyLabel,
+          energyCost: spec.energyCost,
+          cooldownRemaining: this.phaseCooldown,
+          cooldownMax: spec.cooldownSec,
+          active: this.activeRealm === 'phase',
+          ready: this.phaseCooldown <= 0 && this.energy >= spec.energyCost,
+          statusText: this.activeRealm === 'phase' ? 'ECHO' : undefined,
+        };
+      }
+      if (spec.dimension === 'echo') {
+        const echoOn = this.signaturePowers.getEchoActive();
+        return {
+          id: spec.id,
+          name: spec.name,
+          icon: spec.icon,
+          keyLabel: spec.keyLabel,
+          energyCost: spec.energyCost,
+          cooldownRemaining: this.signatureCooldown,
+          cooldownMax: spec.cooldownSec,
+          active: echoOn,
+          ready: this.signatureCooldown <= 0 && this.energy >= spec.energyCost,
+          statusText: echoOn ? 'LIVE' : 'Echo',
+        };
+      }
+      if (spec.dimension === 'gravity') {
+        return {
+          id: spec.id,
+          name: spec.name,
+          icon: spec.icon,
+          keyLabel: spec.keyLabel,
+          energyCost: spec.energyCost,
+          cooldownRemaining: this.signatureCooldown,
+          cooldownMax:
+            this.signaturePowers.gravityMode === 'pull'
+              ? POWERS_CONFIG.gravity.slamCooldownSec
+              : POWERS_CONFIG.gravity.cooldownSec,
+          active: false,
+          ready: this.signatureCooldown <= 0 && this.energy >= spec.energyCost,
+          statusText: this.signaturePowers.gravityMode.toUpperCase(),
+        };
+      }
+      // Probability
+      const probOn = this.signaturePowers.probabilityActive;
+      return {
+        id: spec.id,
+        name: spec.name,
+        icon: spec.icon,
+        keyLabel: spec.keyLabel,
+        energyCost: probOn ? 0 : spec.energyCost,
+        cooldownRemaining: this.signatureCooldown,
+        cooldownMax: spec.cooldownSec,
+        active: probOn,
+        ready: probOn || (this.signatureCooldown <= 0 && this.energy >= spec.energyCost),
+        statusText: probOn ? 'BLINK' : 'Mark',
+      };
+    });
+
     this.callbacks.onHudUpdate({
-      heroName: ACTIVE_STAGE_HERO.codename,
+      activeHeroId: activeHero.id,
+      activeHeroIndex: this.activeHeroIndex,
+      heroName: activeHero.codename,
+      heroRole: activeHero.role,
+      heroAccentHex: accentHex,
+      switchCooldown: this.switchCooldown,
+      switchFlash: Math.min(1, this.switchFlashTimer / POWERS_CONFIG.switching.transitionSec),
+      radialOpen: this.radialOpen,
+      roster,
       regionName: getRegionName(wx, wz, this.telemetry.groundY),
       mode: this.telemetry.mode,
       speedKmh: Math.round(this.telemetry.speedMs * 3.6),
@@ -1313,9 +2251,9 @@ export class AethelEngine {
       pointerLocked: this.pointerLocked,
       muted: this.sound.isMuted(),
       health: Math.round(this.health),
-      maxHealth: COMBAT_CONFIG.player.maxHealth,
+      maxHealth: activeHero.stats.maxHealth,
       energy: Math.round(this.energy),
-      maxEnergy: COMBAT_CONFIG.player.maxEnergy,
+      maxEnergy: activeHero.stats.maxEnergy,
       comboStep: this.activeAction === 'melee' ? this.comboStep + 1 : 0,
       enemiesAlive: this.droneManager.getActiveCount(),
       enemiesDefeated: this.enemiesDefeated,
@@ -1329,63 +2267,36 @@ export class AethelEngine {
       isRewinding: this.rewind.isRewinding,
       phaseFlash: Math.min(1, this.phaseFlashTimer / POWERS_CONFIG.phaseShift.transitionDurationSec),
       riftBanner: this.riftBannerText,
-      powers: [
-        {
-          id: 'time-slow',
-          name: 'Slow Time',
-          icon: 'clock',
-          keyLabel: POWERS_CONFIG.timeSlow.keyLabel,
-          energyCost: POWERS_CONFIG.timeSlow.energyCost,
-          cooldownRemaining: this.timeSlowCooldown,
-          cooldownMax: POWERS_CONFIG.timeSlow.cooldownSec,
-          active: this.timeSlowRemaining > 0,
-          ready:
-            this.timeSlowCooldown <= 0 &&
-            this.timeSlowRemaining <= 0 &&
-            this.energy >= POWERS_CONFIG.timeSlow.energyCost,
-          statusText: this.timeSlowRemaining > 0 ? `${this.timeSlowRemaining.toFixed(1)}s` : undefined,
-        },
-        {
-          id: 'time-rewind',
-          name: 'Rewind',
-          icon: 'rewind',
-          keyLabel: POWERS_CONFIG.rewind.keyLabel,
-          energyCost: POWERS_CONFIG.rewind.energyCost,
-          cooldownRemaining: this.rewindCooldown,
-          cooldownMax: POWERS_CONFIG.rewind.cooldownSec,
-          active: this.rewind.isRewinding,
-          ready:
-            this.rewindCooldown <= 0 &&
-            this.rewind.canRewind() &&
-            this.energy >= POWERS_CONFIG.rewind.energyCost,
-          statusText: this.rewind.isRewinding ? 'REW' : `${this.rewind.getBufferedSeconds().toFixed(0)}s`,
-        },
-        {
-          id: 'rift-phase',
-          name: 'Phase Shift',
-          icon: 'phase',
-          keyLabel: POWERS_CONFIG.phaseShift.keyLabel,
-          energyCost: POWERS_CONFIG.phaseShift.energyCost,
-          cooldownRemaining: this.phaseCooldown,
-          cooldownMax: POWERS_CONFIG.phaseShift.cooldownSec,
-          active: this.activeRealm === 'phase',
-          ready: this.phaseCooldown <= 0 && this.energy >= POWERS_CONFIG.phaseShift.energyCost,
-          statusText: this.activeRealm === 'phase' ? 'ECHO' : undefined,
-        },
-      ],
+      powers,
       lockedTarget:
         this.lockedDrone && this.lockedDrone.alive
           ? {
               name:
-                this.lockedDrone.kind === 'wraith'
-                  ? POWERS_CONFIG.wraith.name
-                  : COMBAT_CONFIG.drone.name,
+                this.lockedDrone.kind === 'boss'
+                  ? 'Kaelen-Zero'
+                  : this.lockedDrone.kind === 'wraith'
+                    ? POWERS_CONFIG.wraith.name
+                    : COMBAT_CONFIG.drone.name,
               hp: Math.round(this.lockedDrone.hp),
               maxHp: this.lockedDrone.maxHp,
               state: this.lockedDrone.state,
               distanceM: Math.round(this.lockedDrone.localPos.distanceTo(this.player.renderPos)),
             }
           : null,
+      worldX: wx,
+      worldZ: wz,
+      worldMapOpen: this.worldMapOpen,
+      hasSave: hasSavedGame(),
+      saveToast: this.saveToast,
+      enemyDots: this.droneManager.drones
+        .filter((d) => d.alive && d.realm === this.activeRealm)
+        .slice(0, 32)
+        .map((d) => ({
+          x: this.chunkManager.originX + d.localPos.x,
+          z: this.chunkManager.originZ + d.localPos.z,
+          kind: d.kind,
+        })),
+      mission: this.missions.getHudState(this.droneManager, this.activeRealm),
     });
   }
 
@@ -1429,14 +2340,23 @@ export class AethelEngine {
     this.lastTimeMs = now;
     const frameDt = Math.min(Math.max(rawDt, 0.001), MOVEMENT_CONFIG.physics.maxFrameDt);
 
-    // Hit-stop briefly freezes simulation while keeping camera shake/rendering crisp
+    // Hit-stop or World Map briefly freezes simulation; radial wheel slows world time
     let simDt = frameDt;
-    if (this.hitstopTimer > 0 && this.phase === 'playing') {
+    if (this.phase === 'playing' && this.worldMapOpen) {
+      simDt = 0;
+    } else if (this.hitstopTimer > 0 && this.phase === 'playing') {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
       simDt = 0;
+    } else if (this.radialOpen && this.phase === 'playing') {
+      simDt = frameDt * POWERS_CONFIG.switching.wheelTimeScale;
     }
 
-    if (this.phase !== 'paused') {
+    if (this.saveToastTimer > 0) {
+      this.saveToastTimer = Math.max(0, this.saveToastTimer - frameDt);
+      if (this.saveToastTimer <= 0) this.saveToast = null;
+    }
+
+    if (this.phase !== 'paused' && !this.worldMapOpen) {
       this.elapsedSec += simDt;
     }
 
@@ -1449,6 +2369,12 @@ export class AethelEngine {
         this.chunkManager.originZ,
       );
       this.sky.update(this.cameraRig.camera.position, this.elapsedSec);
+      this.city.update(
+        frameDt,
+        this.elapsedSec,
+        this.chunkManager.originX + this.player.renderPos.x,
+        this.chunkManager.originZ + this.player.renderPos.z,
+      );
       this.ocean.update(
         this.player.renderPos.x,
         this.player.renderPos.z,
@@ -1474,6 +2400,7 @@ export class AethelEngine {
         this.phaseBlend = THREE.MathUtils.damp(this.phaseBlend, targetPhase, 5.8, simDt);
         if (Math.abs(this.phaseBlend - prevPhase) > 0.0005) {
           this.applyRealmVisuals(this.phaseBlend);
+          this.city.setPhaseBlend(this.phaseBlend);
         }
 
         const playerDt =
@@ -1500,10 +2427,14 @@ export class AethelEngine {
               this.player.rig.root.rotation.y = yaw;
             },
             (snap) => {
-              const minSafeY =
+              const terrainFloor =
                 Math.max(WORLD_CONFIG.seaLevel, getTerrainHeight(snap.worldX, snap.worldZ, 'full')) +
                 (snap.isGrounded ? 0 : POWERS_CONFIG.phaseShift.safeFloorClearance);
-              const ly = Math.max(snap.worldY, minSafeY);
+              const ly = this.city.getSafeClearanceY(
+                snap.worldX,
+                Math.max(snap.worldY, terrainFloor),
+                snap.worldZ,
+              );
               this.player.currPos.set(
                 snap.worldX - this.chunkManager.originX,
                 ly,
@@ -1636,6 +2567,7 @@ export class AethelEngine {
         const worldX = this.chunkManager.originX + this.player.renderPos.x;
         const worldZ = this.chunkManager.originZ + this.player.renderPos.z;
         this.chunkManager.update(worldX, worldZ);
+        this.city.update(enemyDt, this.elapsedSec, worldX, worldZ);
 
         // Update floating shortcut rifts inside parallel Echo Realm
         this.phaseRifts.update(
@@ -1670,6 +2602,64 @@ export class AethelEngine {
           },
         );
 
+        // Update hero-unique 5th-dimension signature power VFX & Echo attack replays
+        this.cameraRig.camera.getWorldDirection(_camDir);
+        this.signaturePowers.update(
+          playerDt,
+          this.elapsedSec,
+          this.player.renderPos,
+          this.cameraRig.camera.position,
+          _camDir,
+          this.chunkManager.originX,
+          this.chunkManager.originZ,
+          this.droneManager,
+          (action, localOrigin) => {
+            if (action.kind === 'melee') {
+              const step = HERO_ROSTER[0].meleeCombo[action.comboStep % 3];
+              this.combat.spawnMeleeSlash(
+                localOrigin,
+                action.yaw,
+                step.slashRadius * 1.2,
+                POWERS_CONFIG.echo.color,
+                0,
+              );
+              this.sound.playMeleeSwing(action.comboStep % 3);
+              let kills = 0;
+              for (let i = 0; i < this.droneManager.drones.length; i++) {
+                const d = this.droneManager.drones[i];
+                if (!d.alive || d.realm !== this.activeRealm) continue;
+                if (d.localPos.distanceTo(localOrigin) <= POWERS_CONFIG.echo.meleeRadius) {
+                  _tmpVec.subVectors(d.localPos, localOrigin).normalize();
+                  const k = this.droneManager.damageDrone(
+                    d,
+                    Math.round(step.damage * 0.85),
+                    _tmpVec,
+                    step.knockback * 0.7,
+                  );
+                  if (k) {
+                    kills++;
+                    if (this.lockedDrone?.id === d.id) this.lockedDrone = null;
+                  }
+                  this.combat.spawnBurst(d.localPos, POWERS_CONFIG.echo.color, 14, 12, 0.34);
+                }
+              }
+              if (kills > 0) {
+                this.enemiesDefeated += kills;
+                this.sound.playDroneExplode();
+              }
+            } else {
+              _tmpVec.set(action.aimDirX, action.aimDirY, action.aimDirZ).normalize();
+              _tmpVec2.copy(localOrigin).addScaledVector(_tmpVec, 1.2);
+              _tmpVec2.y += 1.3;
+              this.combat.spawnProjectile('player', _tmpVec2, _tmpVec, {
+                chargeRatio: action.chargeRatio * POWERS_CONFIG.echo.blastDamageScale,
+                homingTarget: this.findSoftAimTarget(),
+              });
+              this.sound.playEnergyBlast(action.chargeRatio * 0.6);
+            }
+          },
+        );
+
         // Update enemy AI & projectiles (slowed smoothly during Time Slow!)
         this.droneManager.update(
           enemyDt,
@@ -1688,6 +2678,22 @@ export class AethelEngine {
             this.sound.playEnemyTelegraph();
           },
         );
+
+        // Update story missions, beacons, rescues & boss phases (skip while downed)
+        if (this.respawnTimer <= 0) {
+          this.missions.update(
+            simDt,
+            this.elapsedSec,
+            worldX,
+            this.player.renderPos.y,
+            worldZ,
+            this.activeRealm,
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+            this.droneManager,
+            this.missionCallbacks,
+          );
+        }
 
         this.combat.update(
           playerDt,
@@ -1752,7 +2758,7 @@ export class AethelEngine {
       this.sound.updateWind(0, 0, false, false);
     }
 
-    if (this.composer) {
+    if (this.composer && this.bloomEnabled) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.cameraRig.camera);
@@ -1767,13 +2773,16 @@ export class AethelEngine {
     window.clearTimeout(this.timeoutId);
     this.unbindEvents();
     this.chunkManager.dispose();
+    this.city.dispose();
     this.droneManager.dispose();
     this.combat.dispose();
     this.rewind.dispose();
     this.phaseRifts.dispose();
+    this.signaturePowers.dispose();
+    this.missions.dispose();
     this.sky.dispose();
     this.ocean.dispose();
-    this.player.rig.dispose();
+    for (const rig of this.heroRigs) rig.dispose();
     this.windPoints.geometry.dispose();
     this.windMaterial.dispose();
     this.textures.dispose();

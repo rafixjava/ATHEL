@@ -39,12 +39,12 @@ export const WORLD_CONFIG = {
 export const REGION_SITES: RegionSite[] = [
   {
     id: 'solis-prime',
-    name: 'Solis Prime Plateau',
+    name: 'Solis Prime',
     kind: 'capital',
-    x: 4200,
-    z: -6800,
-    radius: 3200,
-    targetElevation: 38,
+    x: -180,
+    z: -720,
+    radius: 640,
+    targetElevation: 42,
   },
   {
     id: 'harrowbend',

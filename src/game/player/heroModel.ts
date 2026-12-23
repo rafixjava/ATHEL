@@ -115,8 +115,10 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
     }),
   );
 
+  const p = spec.proportions;
   const root = new THREE.Group();
   root.name = `Hero_${spec.id}`;
+  root.scale.setScalar(p.overallScale);
 
   // Contact shadow remains anchored independently to ground height
   const shadowGeo = track(new THREE.PlaneGeometry(2.1, 2.1));
@@ -139,7 +141,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   hips.position.set(0, metrics.hipRestY, 0);
   root.add(hips);
 
-  const pelvisGeo = track(new THREE.CylinderGeometry(0.195, 0.17, 0.18, 10));
+  const pelvisGeo = track(new THREE.CylinderGeometry(0.195 * p.torsoWidth, 0.17 * p.torsoWidth, 0.18, 10));
   pelvisGeo.scale(1.12, 1, 0.78);
   const pelvis = new THREE.Mesh(pelvisGeo, suitAccentMat);
   pelvis.position.set(0, 0.02, 0);
@@ -147,7 +149,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   pelvis.receiveShadow = true;
   hips.add(pelvis);
 
-  const beltGeo = track(new THREE.BoxGeometry(0.44, 0.065, 0.30));
+  const beltGeo = track(new THREE.BoxGeometry(0.44 * p.torsoWidth, 0.065, 0.30 * Math.max(1, p.torsoWidth * 0.92)));
   const belt = new THREE.Mesh(beltGeo, armorMat);
   belt.position.set(0, 0.09, 0);
   belt.castShadow = true;
@@ -155,7 +157,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
 
   const beltBuckleGeo = track(new THREE.BoxGeometry(0.10, 0.075, 0.05));
   const beltBuckle = new THREE.Mesh(beltBuckleGeo, glowMat);
-  beltBuckle.position.set(0, 0.09, -0.155);
+  beltBuckle.position.set(0, 0.09, -0.155 * Math.max(1, p.torsoWidth * 0.92));
   hips.add(beltBuckle);
 
   // SPINE (lumbar / abdomen)
@@ -164,7 +166,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   spine.position.set(0, 0.11, 0);
   hips.add(spine);
 
-  const abdomenGeo = track(new THREE.CylinderGeometry(0.20, 0.175, 0.25, 10));
+  const abdomenGeo = track(new THREE.CylinderGeometry(0.20 * p.torsoWidth, 0.175 * p.torsoWidth, 0.25, 10));
   abdomenGeo.scale(1.1, 1, 0.78);
   const abdomen = new THREE.Mesh(abdomenGeo, suitMat);
   abdomen.position.set(0, 0.125, 0);
@@ -178,7 +180,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   chest.position.set(0, 0.24, 0);
   spine.add(chest);
 
-  const torsoGeo = track(new THREE.CylinderGeometry(0.265, 0.205, 0.36, 10));
+  const torsoGeo = track(new THREE.CylinderGeometry(0.265 * p.torsoWidth, 0.205 * p.torsoWidth, 0.36, 10));
   torsoGeo.scale(1.18, 1, 0.78);
   const torso = new THREE.Mesh(torsoGeo, suitMat);
   torso.position.set(0, 0.18, 0);
@@ -249,30 +251,44 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   jaw.castShadow = true;
   head.add(jaw);
 
-  const crestGeo = track(new THREE.BoxGeometry(0.048, 0.11, 0.24));
-  const crest = new THREE.Mesh(crestGeo, armorMat);
-  crest.position.set(0, 0.22, 0.01);
-  crest.rotation.x = -0.18;
-  crest.castShadow = true;
-  head.add(crest);
+  if (p.helmetStyle === 'juggernaut') {
+    const browGeo = track(new THREE.BoxGeometry(0.32, 0.12, 0.28));
+    const brow = new THREE.Mesh(browGeo, armorMat);
+    brow.position.set(0, 0.18, -0.02);
+    brow.castShadow = true;
+    head.add(brow);
+  } else if (p.helmetStyle === 'assassin') {
+    const cowlGeo = track(new THREE.ConeGeometry(0.11, 0.28, 4));
+    cowlGeo.rotateX(Math.PI * 0.42);
+    const cowl = new THREE.Mesh(cowlGeo, suitAccentMat);
+    cowl.position.set(0, 0.19, 0.08);
+    head.add(cowl);
+  } else {
+    const crestGeo = track(new THREE.BoxGeometry(0.048, 0.11, 0.24));
+    const crest = new THREE.Mesh(crestGeo, armorMat);
+    crest.position.set(0, 0.22, 0.01);
+    crest.rotation.x = -0.18;
+    crest.castShadow = true;
+    head.add(crest);
+  }
 
-  const visorGeo = track(new THREE.BoxGeometry(0.21, 0.055, 0.08));
+  const visorGeo = track(new THREE.BoxGeometry(p.helmetStyle === 'juggernaut' ? 0.25 : 0.20, 0.048, 0.08));
   const visor = new THREE.Mesh(visorGeo, glowMat);
   visor.position.set(0, 0.12, -0.11);
   head.add(visor);
 
   // ARMS (shoulder -> upperArm -> elbow -> forearm -> hand)
-  const pauldronGeo = track(new THREE.SphereGeometry(0.12, 12, 10));
+  const pauldronGeo = track(new THREE.SphereGeometry(0.12 * p.limbThickness * (p.helmetStyle === 'juggernaut' ? 1.25 : 1), 12, 10));
   pauldronGeo.scale(1.18, 0.72, 1.05);
-  const upperArmGeo = track(new THREE.CapsuleGeometry(0.062, 0.20, 4, 8));
-  const elbowJointGeo = track(new THREE.SphereGeometry(0.058, 10, 8));
-  const forearmGeo = track(new THREE.CylinderGeometry(0.056, 0.046, 0.27, 8));
-  const handGeo = track(new THREE.BoxGeometry(0.078, 0.095, 0.095));
+  const upperArmGeo = track(new THREE.CapsuleGeometry(0.062 * p.limbThickness, 0.20, 4, 8));
+  const elbowJointGeo = track(new THREE.SphereGeometry(0.058 * p.limbThickness, 10, 8));
+  const forearmGeo = track(new THREE.CylinderGeometry(0.056 * p.limbThickness, 0.046 * p.limbThickness, 0.27, 8));
+  const handGeo = track(new THREE.BoxGeometry(0.078 * p.limbThickness, 0.095 * p.limbThickness, 0.095 * p.limbThickness));
 
   const buildArm = (side: -1 | 1): ArmRig => {
     const shoulder = new THREE.Group();
     shoulder.name = side < 0 ? 'LeftShoulder' : 'RightShoulder';
-    shoulder.position.set(side * 0.34, 0.30, 0);
+    shoulder.position.set(side * 0.34 * p.shoulderWidth, 0.30, 0);
     chest.add(shoulder);
 
     const pauldron = new THREE.Mesh(pauldronGeo, armorMat);
@@ -389,49 +405,84 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   const leftLeg = buildLeg(-1);
   const rightLeg = buildLeg(1);
 
-  // 3-SEGMENT ARTICULATED DYNAMIC CAPE
+  // 3-SEGMENT ARTICULATED BACK RIG (broad cape / twin reactor thrusters / split assassin scarf)
   const capeUpper = new THREE.Group();
   capeUpper.position.set(0, 0.31, 0.195);
   chest.add(capeUpper);
-
-  const upperShape = new THREE.Shape();
-  upperShape.moveTo(-0.24, 0);
-  upperShape.lineTo(0.24, 0);
-  upperShape.lineTo(0.32, -0.44);
-  upperShape.lineTo(-0.32, -0.44);
-  upperShape.closePath();
-  const upperCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(upperShape)), capeMat);
-  upperCapeMesh.castShadow = true;
-  capeUpper.add(upperCapeMesh);
 
   const capeMid = new THREE.Group();
   capeMid.position.set(0, -0.44, 0);
   capeUpper.add(capeMid);
 
-  const midShape = new THREE.Shape();
-  midShape.moveTo(-0.32, 0);
-  midShape.lineTo(0.32, 0);
-  midShape.lineTo(0.41, -0.46);
-  midShape.lineTo(-0.41, -0.46);
-  midShape.closePath();
-  const midCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(midShape)), capeMat);
-  midCapeMesh.castShadow = true;
-  capeMid.add(midCapeMesh);
-
   const capeLower = new THREE.Group();
   capeLower.position.set(0, -0.46, 0);
   capeMid.add(capeLower);
 
-  const lowerShape = new THREE.Shape();
-  lowerShape.moveTo(-0.41, 0);
-  lowerShape.lineTo(0.41, 0);
-  lowerShape.lineTo(0.47, -0.44);
-  lowerShape.lineTo(0, -0.56);
-  lowerShape.lineTo(-0.47, -0.44);
-  lowerShape.closePath();
-  const lowerCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(lowerShape)), capeMat);
-  lowerCapeMesh.castShadow = true;
-  capeLower.add(lowerCapeMesh);
+  if (p.backStyle === 'cape') {
+    const upperShape = new THREE.Shape();
+    upperShape.moveTo(-0.24, 0);
+    upperShape.lineTo(0.24, 0);
+    upperShape.lineTo(0.32, -0.44);
+    upperShape.lineTo(-0.32, -0.44);
+    upperShape.closePath();
+    const upperCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(upperShape)), capeMat);
+    upperCapeMesh.castShadow = true;
+    capeUpper.add(upperCapeMesh);
+
+    const midShape = new THREE.Shape();
+    midShape.moveTo(-0.32, 0);
+    midShape.lineTo(0.32, 0);
+    midShape.lineTo(0.41, -0.46);
+    midShape.lineTo(-0.41, -0.46);
+    midShape.closePath();
+    const midCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(midShape)), capeMat);
+    midCapeMesh.castShadow = true;
+    capeMid.add(midCapeMesh);
+
+    const lowerShape = new THREE.Shape();
+    lowerShape.moveTo(-0.41, 0);
+    lowerShape.lineTo(0.41, 0);
+    lowerShape.lineTo(0.47, -0.44);
+    lowerShape.lineTo(0, -0.56);
+    lowerShape.lineTo(-0.47, -0.44);
+    lowerShape.closePath();
+    const lowerCapeMesh = new THREE.Mesh(track(new THREE.ShapeGeometry(lowerShape)), capeMat);
+    lowerCapeMesh.castShadow = true;
+    capeLower.add(lowerCapeMesh);
+  } else if (p.backStyle === 'scarf') {
+    // Sleek twin split-tail assassin scarf
+    const scarfSegGeo = track(new THREE.BoxGeometry(0.11, 0.44, 0.025));
+    for (const side of [-1, 1] as const) {
+      const s1 = new THREE.Mesh(scarfSegGeo, capeMat);
+      s1.position.set(side * 0.14, -0.22, 0);
+      s1.castShadow = true;
+      capeUpper.add(s1);
+
+      const s2 = new THREE.Mesh(scarfSegGeo, capeMat);
+      s2.position.set(side * 0.19, -0.22, 0);
+      s2.castShadow = true;
+      capeMid.add(s2);
+
+      const s3 = new THREE.Mesh(track(new THREE.BoxGeometry(0.08, 0.36, 0.02)), glowMat);
+      s3.position.set(side * 0.22, -0.18, 0);
+      capeLower.add(s3);
+    }
+  } else {
+    // Bastion heavy twin dorsal gravity-reactor thrusters (mounted directly to chest)
+    const podGeo = track(new THREE.BoxGeometry(0.22, 0.48, 0.22));
+    const coreGeo = track(new THREE.CylinderGeometry(0.065, 0.095, 0.14, 8));
+    for (const side of [-1, 1] as const) {
+      const pod = new THREE.Mesh(podGeo, armorMat);
+      pod.position.set(side * 0.22, 0.22, 0.26);
+      pod.rotation.x = 0.1;
+      pod.castShadow = true;
+      chest.add(pod);
+
+      const core = new THREE.Mesh(coreGeo, glowMat);
+      core.position.set(side * 0.22, -0.02, 0.26);
+      chest.add(core);
+    }
+  }
 
   return {
     root,

@@ -1,9 +1,8 @@
 import * as THREE from 'three';
 
 /**
- * Procedural atmospheric sky dome with solar halo, warm horizon scattering,
- * and subtle drifting cloud streaks. Built to accept dynamic sun direction
- * so the Day/Night cycle can plug directly into its uniforms in later stages.
+ * Procedural atmospheric sky dome with solar halo, warm horizon scattering band,
+ * multi-layer drifting cirrus clouds, and subtle twinkling starlight in the Echo Realm.
  */
 export class SkyDome {
   public readonly mesh: THREE.Mesh;
@@ -17,10 +16,11 @@ export class SkyDome {
       fog: false,
       uniforms: {
         uSunDir: { value: sunDirection.clone().normalize() },
-        uZenithColor: { value: new THREE.Color(0x2d68a8) },
-        uHorizonColor: { value: new THREE.Color(0xcde0ec) },
-        uGroundColor: { value: new THREE.Color(0x6e8496) },
-        uSunColor: { value: new THREE.Color(0xfff1d2) },
+        uZenithColor: { value: new THREE.Color(0x235b9e) },
+        uHorizonColor: { value: new THREE.Color(0xd2e5f0) },
+        uGroundColor: { value: new THREE.Color(0x647a8e) },
+        uSunColor: { value: new THREE.Color(0xfff0cc) },
+        uPhaseBlend: { value: 0 },
         uTime: { value: 0 },
       },
       vertexShader: /* glsl */ `
@@ -36,6 +36,7 @@ export class SkyDome {
         uniform vec3 uHorizonColor;
         uniform vec3 uGroundColor;
         uniform vec3 uSunColor;
+        uniform float uPhaseBlend;
         uniform float uTime;
         varying vec3 vWorldDir;
 
@@ -57,24 +58,44 @@ export class SkyDome {
         void main() {
           vec3 dir = normalize(vWorldDir);
           float h = dir.y;
+          vec3 sunNorm = normalize(uSunDir);
 
-          // Smooth sky zenith to horizon atmospheric scattering
+          // Atmospheric zenith-to-horizon scattering gradient
           vec3 sky = h >= 0.0
-            ? mix(uHorizonColor, uZenithColor, pow(clamp(h, 0.0, 1.0), 0.56))
-            : mix(uHorizonColor, uGroundColor, pow(clamp(-h, 0.0, 1.0), 0.6));
+            ? mix(uHorizonColor, uZenithColor, pow(clamp(h, 0.0, 1.0), 0.52))
+            : mix(uHorizonColor, uGroundColor, pow(clamp(-h, 0.0, 1.0), 0.62));
 
-          // Solar forward scatter halo + crisp disc
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          sky += uSunColor * pow(sunDot, 10.0) * 0.24;
-          sky += uSunColor * pow(sunDot, 128.0) * 0.55;
-          sky += vec3(1.0, 0.98, 0.92) * smoothstep(0.9992, 0.9997, sunDot) * 1.4;
+          // Warm Mie scattering band hugs the horizon smoothly
+          float horizonBand = exp(-abs(h) * 8.5);
+          sky = mix(sky, mix(uSunColor, uHorizonColor, 0.42), horizonBand * 0.34);
 
-          // High wispy cirrus clouds above horizon
-          if (h > 0.03) {
-            vec2 cloudUv = dir.xz / (h + 0.16) * 2.2 + vec2(uTime * 0.004, uTime * 0.0018);
-            float c = vnoise(cloudUv) * 0.6 + vnoise(cloudUv * 2.1 + 4.3) * 0.3 + vnoise(cloudUv * 4.5) * 0.1;
-            float cloudAlpha = smoothstep(0.56, 0.84, c) * smoothstep(0.03, 0.22, h) * 0.42;
-            vec3 cloudCol = mix(vec3(0.95, 0.96, 0.98), uSunColor, pow(sunDot, 4.0) * 0.45);
+          // Solar forward scatter halo + soft crisp disc
+          float sunDot = max(dot(dir, sunNorm), 0.0);
+          sky += uSunColor * pow(sunDot, 7.0) * 0.28;
+          sky += uSunColor * pow(sunDot, 96.0) * 0.62;
+          sky += vec3(1.0, 0.98, 0.92) * smoothstep(0.9990, 0.9997, sunDot) * 1.45;
+
+          // Subtle twinkling starlight inside the parallel Echo Realm
+          if (uPhaseBlend > 0.01 && h > 0.04) {
+            vec2 starCell = floor(dir.xz / (h + 0.35) * 95.0);
+            float seed = hash2(starCell);
+            if (seed > 0.985) {
+              float twinkle = 0.55 + 0.45 * sin(uTime * 2.4 + seed * 120.0);
+              sky += vec3(0.82, 0.78, 1.0) * twinkle * smoothstep(0.04, 0.28, h) * uPhaseBlend * 0.9;
+            }
+          }
+
+          // Layered drifting high cirrus + soft sunlit cumulus bands
+          if (h > 0.025) {
+            vec2 baseUv = dir.xz / (h + 0.17);
+            vec2 uvA = baseUv * 1.9 + vec2(uTime * 0.0045, uTime * 0.0018);
+            vec2 uvB = baseUv * 3.8 + vec2(-uTime * 0.0022, uTime * 0.003);
+            float c1 = vnoise(uvA) * 0.58 + vnoise(uvA * 2.1 + 4.3) * 0.28 + vnoise(uvA * 4.4) * 0.14;
+            float c2 = vnoise(uvB + 9.2);
+            float cloudAlpha = smoothstep(0.54, 0.82, c1 * 0.78 + c2 * 0.22) * smoothstep(0.025, 0.2, h) * 0.46;
+            vec3 shadeCol = mix(vec3(0.76, 0.82, 0.9), vec3(0.28, 0.2, 0.48), uPhaseBlend);
+            vec3 litCol = mix(vec3(0.98, 0.97, 0.95), uSunColor, 0.38 + pow(sunDot, 4.0) * 0.42);
+            vec3 cloudCol = mix(shadeCol, litCol, smoothstep(0.45, 0.88, c1) * 0.75 + pow(sunDot, 3.0) * 0.25);
             sky = mix(sky, cloudCol, cloudAlpha);
           }
 
@@ -99,6 +120,10 @@ export class SkyDome {
     (this.material.uniforms.uHorizonColor.value as THREE.Color).set(horizon);
     (this.material.uniforms.uGroundColor.value as THREE.Color).set(ground);
     (this.material.uniforms.uSunColor.value as THREE.Color).set(sun);
+  }
+
+  public setPhaseBlend(blend: number): void {
+    this.material.uniforms.uPhaseBlend.value = blend;
   }
 
   public update(cameraPos: THREE.Vector3, elapsed: number): void {

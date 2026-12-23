@@ -5,6 +5,7 @@ import { getTerrainHeight } from '../world/terrainMath';
 import { buildDroneModel, type DroneRig } from './droneModel';
 
 import { POWERS_CONFIG } from '../../data/powersConfig';
+import { buildBossModel, type BossRig } from './bossModel';
 import { buildPhaseEnemyModel } from './phaseEnemyModel';
 
 export type DroneAIState = 'patrol' | 'chase' | 'telegraph' | 'retreat';
@@ -12,7 +13,7 @@ export type WorldRealm = 'normal' | 'phase';
 
 export interface DroneEntity {
   id: number;
-  kind: 'drone' | 'wraith';
+  kind: 'drone' | 'wraith' | 'boss';
   realm: WorldRealm;
   rig: DroneRig;
   localPos: THREE.Vector3;
@@ -30,6 +31,7 @@ export interface DroneEntity {
   telegraphTimer: number;
   hurtFlashTimer: number;
   alive: boolean;
+  missionTag?: string;
 }
 
 export interface DroneShotEvent {
@@ -163,17 +165,142 @@ export class DroneManager {
     }
   }
 
+  public bossShieldActive = false;
+  public bossResonanceActive = false;
+
+  public countByTag(tag: string): number {
+    let c = 0;
+    for (let i = 0; i < this.drones.length; i++) {
+      const d = this.drones[i];
+      if (d.alive && d.missionTag === tag) c++;
+    }
+    return c;
+  }
+
+  public clearByTag(tag: string): void {
+    for (let i = this.drones.length - 1; i >= 0; i--) {
+      const d = this.drones[i];
+      if (d.missionTag === tag) {
+        this.root.remove(d.rig.root);
+        d.rig.dispose();
+        this.drones.splice(i, 1);
+      }
+    }
+  }
+
+  public getBoss(): DroneEntity | null {
+    for (let i = 0; i < this.drones.length; i++) {
+      const d = this.drones[i];
+      if (d.alive && d.kind === 'boss') return d;
+    }
+    return null;
+  }
+
+  public spawnBoss(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    originX: number,
+    originZ: number,
+    missionTag: string,
+  ): DroneEntity {
+    this.bossShieldActive = false;
+    this.bossResonanceActive = false;
+    const rig = buildBossModel();
+    const localPos = new THREE.Vector3(worldX - originX, worldY, worldZ - originZ);
+    rig.root.position.copy(localPos);
+    rig.root.visible = this.activeRealm === 'normal';
+    this.root.add(rig.root);
+    const boss: DroneEntity = {
+      id: this.nextId++,
+      kind: 'boss',
+      realm: 'normal',
+      rig,
+      localPos,
+      velocity: new THREE.Vector3(),
+      knockbackVel: new THREE.Vector3(),
+      anchorWorldX: worldX,
+      anchorWorldZ: worldZ,
+      patrolAngle: 0,
+      patrolDir: 1,
+      hoverPhase: 0,
+      hp: 620,
+      maxHp: 620,
+      state: 'chase',
+      attackCooldown: 1.6,
+      telegraphTimer: 0,
+      hurtFlashTimer: 0,
+      alive: true,
+      missionTag,
+    };
+    this.drones.push(boss);
+    return boss;
+  }
+
+  public spawnMissionGroup(
+    worldX: number,
+    worldZ: number,
+    baseY: number,
+    count: number,
+    originX: number,
+    originZ: number,
+    kind: 'drone' | 'wraith',
+    realm: WorldRealm,
+    missionTag: string,
+  ): void {
+    const cfg = kind === 'wraith' ? POWERS_CONFIG.wraith : COMBAT_CONFIG.drone;
+    for (let i = 0; i < count; i++) {
+      const angle = (i / Math.max(1, count)) * Math.PI * 2;
+      const spread = count > 1 ? 10 + (i % 2) * 4 : 0;
+      const wx = worldX + Math.cos(angle) * spread;
+      const wz = worldZ + Math.sin(angle) * spread;
+      const rig = kind === 'wraith' ? buildPhaseEnemyModel() : buildDroneModel();
+      const localPos = new THREE.Vector3(wx - originX, baseY + cfg.preferredAltitude + 2, wz - originZ);
+      rig.root.position.copy(localPos);
+      rig.root.visible = realm === this.activeRealm;
+      this.root.add(rig.root);
+      this.drones.push({
+        id: this.nextId++,
+        kind,
+        realm,
+        rig,
+        localPos,
+        velocity: new THREE.Vector3(),
+        knockbackVel: new THREE.Vector3(),
+        anchorWorldX: worldX,
+        anchorWorldZ: worldZ,
+        patrolAngle: angle,
+        patrolDir: i % 2 === 0 ? 1 : -1,
+        hoverPhase: i * 1.3,
+        hp: cfg.maxHealth,
+        maxHp: cfg.maxHealth,
+        state: 'chase',
+        attackCooldown: 1.0 + i * 0.25,
+        telegraphTimer: 0,
+        hurtFlashTimer: 0,
+        alive: true,
+        missionTag,
+      });
+    }
+  }
+
   /**
    * Damages a drone, applies knockback + hurt flash, returns true if defeated.
    */
   public damageDrone(drone: DroneEntity, amount: number, knockDir: THREE.Vector3, knockSpeed: number): boolean {
     if (!drone.alive) return false;
-    drone.hp = Math.max(0, drone.hp - amount);
+    let effAmount = amount;
+    if (drone.kind === 'boss') {
+      if (this.bossShieldActive) effAmount *= 0.25;
+      else if (this.bossResonanceActive) effAmount *= 1.5;
+    }
+    drone.hp = Math.max(0, drone.hp - effAmount);
     drone.hurtFlashTimer = COMBAT_CONFIG.drone.hurtFlashDuration;
-    drone.knockbackVel.addScaledVector(knockDir, knockSpeed);
+    const kbScale = drone.kind === 'boss' ? 0.22 : 1.0;
+    drone.knockbackVel.addScaledVector(knockDir, knockSpeed * kbScale);
 
     // Light stagger interrupts early telegraph on heavy knockback
-    if (knockSpeed >= 24 && drone.state === 'telegraph') {
+    if (drone.kind !== 'boss' && knockSpeed >= 24 && drone.state === 'telegraph') {
       drone.state = 'chase';
       drone.telegraphTimer = 0;
       drone.attackCooldown = 1.1;
@@ -211,10 +338,20 @@ export class DroneManager {
         continue;
       }
       d.rig.root.visible = true;
+      const isBoss = d.kind === 'boss';
       const cfg = d.kind === 'wraith' ? POWERS_CONFIG.wraith : COMBAT_CONFIG.drone;
 
       d.attackCooldown = Math.max(0, d.attackCooldown - dt);
       d.hurtFlashTimer = Math.max(0, d.hurtFlashTimer - dt);
+
+      if (isBoss) {
+        const bRig = d.rig as BossRig;
+        bRig.shieldMesh.visible = this.bossShieldActive;
+        if (this.bossShieldActive) {
+          bRig.shieldMesh.rotation.y += dt * 1.4;
+          bRig.shieldMat.opacity = 0.24 + Math.sin(elapsed * 6) * 0.1;
+        }
+      }
 
       _toPlayer.set(
         playerPos.x - d.localPos.x,
@@ -223,7 +360,7 @@ export class DroneManager {
       );
       const dist = _toPlayer.length();
       const horizDist = Math.hypot(_toPlayer.x, _toPlayer.z);
-      const lowHp = d.hp / d.maxHp <= cfg.retreatHealthRatio;
+      const lowHp = !isBoss && d.hp / d.maxHp <= cfg.retreatHealthRatio;
 
       // State transitions
       if (d.state === 'telegraph') {
@@ -238,10 +375,14 @@ export class DroneManager {
               playerPos.z - _muzzleWorld.z,
             )
             .normalize();
-          onShot({ origin: _muzzleWorld.clone(), direction: _shotDir.clone(), kind: d.kind });
+          onShot({
+            origin: _muzzleWorld.clone(),
+            direction: _shotDir.clone(),
+            kind: d.kind === 'wraith' ? 'wraith' : 'drone',
+          });
 
           d.state = lowHp ? 'retreat' : 'chase';
-          d.attackCooldown = lowHp ? cfg.retreatAttackCooldown : cfg.attackCooldown;
+          d.attackCooldown = isBoss ? 1.4 : lowHp ? cfg.retreatAttackCooldown : cfg.attackCooldown;
         }
       } else if (lowHp && dist < cfg.loseInterestRange) {
         d.state = 'retreat';
@@ -427,7 +568,7 @@ export class DroneManager {
     originZ: number,
     outSlots: Array<{
       id: number;
-      kind: 'drone' | 'wraith';
+      kind: 'drone' | 'wraith' | 'boss';
       realm: WorldRealm;
       worldX: number;
       worldY: number;
@@ -439,6 +580,7 @@ export class DroneManager {
       maxHp: number;
       state: DroneAIState;
       alive: boolean;
+      missionTag?: string;
     }>,
     maxCount: number,
   ): number {
@@ -459,6 +601,7 @@ export class DroneManager {
       s.maxHp = d.maxHp;
       s.state = d.state;
       s.alive = d.alive;
+      s.missionTag = d.missionTag;
     }
     return n;
   }
@@ -468,7 +611,7 @@ export class DroneManager {
     originZ: number,
     slots: Array<{
       id: number;
-      kind: 'drone' | 'wraith';
+      kind: 'drone' | 'wraith' | 'boss';
       realm: WorldRealm;
       worldX: number;
       worldY: number;
@@ -480,6 +623,7 @@ export class DroneManager {
       maxHp: number;
       state: DroneAIState;
       alive: boolean;
+      missionTag?: string;
     }>,
     count: number,
   ): void {
@@ -504,12 +648,18 @@ export class DroneManager {
         d.state = s.state;
         d.telegraphTimer = 0;
         d.alive = true;
+        d.missionTag = s.missionTag;
         d.rig.root.position.copy(d.localPos);
         d.rig.root.visible = d.realm === this.activeRealm;
         nextList.push(d);
       } else {
-        // Recreate enemy if it was defeated within the last 5 seconds
-        const rig = s.kind === 'wraith' ? buildPhaseEnemyModel() : buildDroneModel();
+        // Recreate enemy (including Boss & Wraith) if defeated within the last 5 seconds
+        const rig =
+          s.kind === 'boss'
+            ? buildBossModel()
+            : s.kind === 'wraith'
+              ? buildPhaseEnemyModel()
+              : buildDroneModel();
         const localPos = new THREE.Vector3(s.worldX - originX, s.worldY, s.worldZ - originZ);
         rig.root.position.copy(localPos);
         rig.root.visible = s.realm === this.activeRealm;
@@ -534,6 +684,7 @@ export class DroneManager {
           telegraphTimer: 0,
           hurtFlashTimer: 0,
           alive: true,
+          missionTag: s.missionTag,
         };
         nextList.push(d);
       }

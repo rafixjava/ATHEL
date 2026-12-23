@@ -1,12 +1,33 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronUp, Clock, Pause, RotateCcw, Sparkles, Volume2, VolumeX } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  GitBranch,
+  Orbit,
+  Pause,
+  RotateCcw,
+  Sparkles,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import type { HudSnapshot, PowerHudState } from '../game/core/engine';
+import { TOTAL_MISSIONS } from '../data/missions';
+import { DialogueBox } from './DialogueBox';
+import { Minimap } from './Minimap';
 
 interface HudOverlayProps {
   hud: HudSnapshot;
   onPause: () => void;
   onToggleMute: () => void;
   onRespawnNow: () => void;
+  onOpenRadial: () => void;
+  onSwitchHero: (index: number) => void;
+  onOpenWorldMap: () => void;
+  onRestartMission: () => void;
+  onAdvanceDialogue: () => void;
+  onSkipDialogue: () => void;
 }
 
 const MODE_LABELS: Record<HudSnapshot['mode'], string> = {
@@ -39,7 +60,18 @@ function cardinalFromDeg(deg: number): string {
   return dirs[idx];
 }
 
-export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOverlayProps) {
+export function HudOverlay({
+  hud,
+  onPause,
+  onToggleMute,
+  onRespawnNow,
+  onOpenRadial,
+  onSwitchHero,
+  onOpenWorldMap,
+  onRestartMission,
+  onAdvanceDialogue,
+  onSkipDialogue,
+}: HudOverlayProps) {
   const [controlsExpanded, setControlsExpanded] = useState(true);
 
   useEffect(() => {
@@ -103,6 +135,17 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
         />
       )}
 
+      {/* Brief hero-switch accent ring flash */}
+      {hud.switchFlash > 0.02 && (
+        <div
+          className="pointer-events-none fixed inset-0"
+          style={{
+            opacity: hud.switchFlash * 0.55,
+            background: `radial-gradient(circle at center, rgba(255,255,255,0) 44%, ${hud.heroAccentHex} 100%)`,
+          }}
+        />
+      )}
+
       {/* Minimalist center aim reticle + soft-homing lock cue + charge ring */}
       {!hud.isRespawning && (
         <div className="pointer-events-none fixed inset-0 flex items-center justify-center">
@@ -151,7 +194,8 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
 
       {/* Top perimeter row */}
       <div className="flex items-start justify-between gap-4">
-        {/* Top-left: Region, mode, and Health / Energy bars */}
+        {/* Top-left stack: Hero Panel + Mission Objective Tracker */}
+        <div className="flex flex-col gap-2">
         <div
           className="min-w-[230px] rounded-lg border border-white/12 px-4 py-3 text-slate-100"
           style={{ backgroundColor: 'rgba(8, 14, 24, 0.74)' }}
@@ -167,7 +211,9 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-300">
-            <span>{hud.heroName}</span>
+            <span className="font-semibold" style={{ color: hud.heroAccentHex }}>
+              {hud.heroName}
+            </span>
             <span aria-hidden="true">&middot;</span>
             <span className={hud.isBoosting || hud.isDiving ? 'font-semibold text-sky-300' : hud.isFlying ? 'text-sky-200' : 'text-slate-200'}>
               {hud.isDiving ? 'Diving' : MODE_LABELS[hud.mode]}
@@ -205,12 +251,128 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
                     width: '100%',
                     transformOrigin: 'left center',
                     transform: `scaleX(${enPct / 100})`,
-                    backgroundColor: '#38bdf8',
+                    backgroundColor: hud.heroAccentHex,
                   }}
                 />
               </div>
             </div>
           </div>
+
+          {/* Compact Hero Roster Quick Strip */}
+          {hud.roster.length > 0 && (
+            <div className="pointer-events-auto mt-3 flex items-center gap-1.5 border-t border-white/10 pt-2.5">
+              {hud.roster.map((item, idx) => {
+                const itemHpPct = Math.max(
+                  0,
+                  Math.min(100, (item.health / Math.max(1, item.maxHealth)) * 100),
+                );
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onSwitchHero(idx)}
+                    title={`${item.codename} (${item.hotkey}) · ${item.signatureName}`}
+                    className="flex flex-1 cursor-pointer flex-col rounded border px-1.5 py-1 text-left transition-colors hover:bg-white/10"
+                    style={{
+                      backgroundColor: item.active ? 'rgba(255,255,255,0.09)' : 'rgba(2,6,23,0.45)',
+                      borderColor: item.active ? item.accentHex : 'rgba(255,255,255,0.12)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between text-[9px]">
+                      <span className="font-mono-data font-semibold" style={{ color: item.accentHex }}>
+                        {item.hotkey}
+                      </span>
+                      <span className="truncate text-slate-200">{item.codename.slice(0, 4)}</span>
+                    </div>
+                    <div className="mt-1 h-1 w-full overflow-hidden rounded-sm bg-white/12">
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${itemHpPct}%`,
+                          backgroundColor: itemHpPct < 30 ? '#f43f5e' : '#34d399',
+                        }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={onOpenRadial}
+                title="Hero Switch Wheel (R)"
+                className="flex h-[34px] w-7 cursor-pointer items-center justify-center rounded border border-white/15 text-[10px] font-semibold text-slate-200 hover:bg-white/10"
+                style={{ backgroundColor: 'rgba(2,6,23,0.45)' }}
+              >
+                R
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Compact Objective Tracker / Free Roam Mission Progress */}
+        <div
+          className="pointer-events-auto max-w-[270px] rounded-lg border border-white/12 px-3.5 py-2.5 text-slate-100"
+          style={{ backgroundColor: 'rgba(8, 14, 24, 0.76)' }}
+        >
+          {hud.mission.activeMissionId ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold tracking-[0.14em] text-sky-300 uppercase">
+                  Mission {hud.mission.activeMissionNumber} · Step {hud.mission.stepIndex + 1}/{hud.mission.stepCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={onRestartMission}
+                  title="Restart Mission"
+                  className="cursor-pointer rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 uppercase hover:bg-amber-500/25"
+                >
+                  Restart
+                </button>
+              </div>
+              <div className="mt-0.5 text-xs font-semibold text-white">
+                {hud.mission.activeMissionTitle}
+              </div>
+              {hud.mission.objectiveText && (
+                <div className="mt-1 text-[11px] leading-snug text-slate-200">
+                  {hud.mission.objectiveText}
+                </div>
+              )}
+              {hud.mission.hintText && (
+                <div className="mt-1 text-[10px] leading-snug text-slate-400">
+                  {hud.mission.hintText}
+                </div>
+              )}
+              {hud.mission.wrongRealmWarning && (
+                <div className="mt-1.5 rounded border border-purple-400/50 bg-purple-950/65 px-2 py-1 text-[10px] font-semibold leading-snug text-purple-200">
+                  {hud.mission.wrongRealmWarning}
+                </div>
+              )}
+              {hud.mission.hasCheckpoint && hud.mission.checkpointLabel && (
+                <div className="mt-1.5 text-[10px] font-medium text-emerald-300/90">
+                  Checkpoint: {hud.mission.checkpointLabel}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] font-bold tracking-[0.14em] text-slate-400 uppercase">
+                  Story Progress
+                </div>
+                <div className="mt-0.5 text-xs font-semibold text-white">
+                  {hud.mission.completedIds.length} / {TOTAL_MISSIONS} Missions Complete
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenWorldMap}
+                className="cursor-pointer rounded border border-sky-400/45 bg-sky-500/15 px-2.5 py-1 text-[10px] font-semibold text-sky-200 uppercase hover:bg-sky-500/25"
+              >
+                Missions (M)
+              </button>
+            </div>
+          )}
+        </div>
         </div>
 
         {/* Top-center: Compass / Coords + Locked Target info */}
@@ -232,12 +394,80 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
             </span>
           </div>
 
+          {hud.saveToast && (
+            <div
+              className={`rounded-md border px-3.5 py-1 text-xs font-medium ${
+                hud.saveToast.isError
+                  ? 'border-rose-400/50 text-rose-100'
+                  : 'border-emerald-400/45 text-emerald-100'
+              }`}
+              style={{
+                backgroundColor: hud.saveToast.isError
+                  ? 'rgba(56, 14, 24, 0.9)'
+                  : 'rgba(10, 32, 24, 0.88)',
+              }}
+            >
+              {hud.saveToast.text}
+            </div>
+          )}
+
           {hud.riftBanner && (
             <div
               className="rounded-md border border-violet-300/40 px-3.5 py-1 text-xs font-medium text-violet-100"
               style={{ backgroundColor: 'rgba(28, 16, 48, 0.86)' }}
             >
               {hud.riftBanner}
+            </div>
+          )}
+
+          {hud.mission.bossStatus && (
+            <div
+              className="min-w-[320px] rounded-lg border px-4 py-2.5 text-xs shadow-xl"
+              style={{
+                backgroundColor: 'rgba(16, 12, 22, 0.88)',
+                borderColor: hud.mission.bossStatus.shielded
+                  ? '#fbbf24'
+                  : hud.mission.bossStatus.resonanceActive
+                    ? '#38bdf8'
+                    : 'rgba(245, 158, 11, 0.45)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-4">
+                <span className="font-display font-bold tracking-wide text-amber-200">
+                  {hud.mission.bossStatus.name}
+                </span>
+                <span className="font-mono-data text-[11px] text-slate-200">
+                  Phase {hud.mission.bossStatus.phase}/3 · {hud.mission.bossStatus.hp}/{hud.mission.bossStatus.maxHp}
+                </span>
+              </div>
+              <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-sm bg-white/15">
+                <div
+                  className="h-full transition-transform duration-100"
+                  style={{
+                    width: '100%',
+                    transformOrigin: 'left center',
+                    transform: `scaleX(${Math.max(0, hud.mission.bossStatus.hp / Math.max(1, hud.mission.bossStatus.maxHp))})`,
+                    backgroundColor: hud.mission.bossStatus.shielded ? '#fbbf24' : '#f97316',
+                  }}
+                />
+              </div>
+              {hud.mission.bossStatus.shielded && (
+                <div className="mt-1 text-[10px] font-bold tracking-wider text-amber-300 uppercase">
+                  Temporal Aegis Active — Use Slow Time (1) or Rewind (2)!
+                </div>
+              )}
+              {!hud.mission.bossStatus.shielded && hud.mission.bossStatus.resonanceActive && (
+                <div className="mt-1 text-[10px] font-bold tracking-wider text-sky-300 uppercase">
+                  Hero Resonance Active — +50% Damage!
+                </div>
+              )}
+              {!hud.mission.bossStatus.shielded &&
+                !hud.mission.bossStatus.resonanceActive &&
+                hud.mission.bossStatus.phase === 3 && (
+                  <div className="mt-1 text-[10px] font-bold tracking-wider text-cyan-200 uppercase">
+                    Switch Heroes (F1–F3 / R) for Resonance Burst!
+                  </div>
+                )}
             </div>
           )}
 
@@ -277,26 +507,40 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
           )}
         </div>
 
-        {/* Top-right: Audio & Pause buttons */}
-        <div className="pointer-events-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-lg border border-white/12 text-slate-100 transition-colors hover:bg-slate-800/90 focus-visible:outline-2 focus-visible:outline-sky-300"
-            style={{ backgroundColor: 'rgba(8, 14, 24, 0.72)' }}
-          >
-            {hud.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={onPause}
-            aria-label="Pause game"
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-lg border border-white/12 text-slate-100 transition-colors hover:bg-slate-800/90 focus-visible:outline-2 focus-visible:outline-sky-300"
-            style={{ backgroundColor: 'rgba(8, 14, 24, 0.72)' }}
-          >
-            <Pause className="h-4 w-4" />
-          </button>
+        {/* Top-right: Audio, Pause, and Circular Minimap */}
+        <div className="pointer-events-auto flex flex-col items-end gap-2.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
+              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-lg border border-white/12 text-slate-100 transition-colors hover:bg-slate-800/90 focus-visible:outline-2 focus-visible:outline-sky-300"
+              style={{ backgroundColor: 'rgba(8, 14, 24, 0.72)' }}
+            >
+              {hud.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={onPause}
+              aria-label="Pause game"
+              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-lg border border-white/12 text-slate-100 transition-colors hover:bg-slate-800/90 focus-visible:outline-2 focus-visible:outline-sky-300"
+              style={{ backgroundColor: 'rgba(8, 14, 24, 0.72)' }}
+            >
+              <Pause className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="hidden sm:block">
+            <Minimap
+              worldX={hud.worldX}
+              worldZ={hud.worldZ}
+              headingDeg={hud.headingDeg}
+              realm={hud.inPhaseRealm ? 'phase' : 'normal'}
+              markers={hud.mission.markers}
+              enemies={hud.enemyDots}
+              onOpenWorldMap={onOpenWorldMap}
+            />
+          </div>
         </div>
       </div>
 
@@ -373,14 +617,16 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
               className="hidden flex-wrap items-center justify-center gap-x-3.5 gap-y-1 rounded-lg rounded-t-none border border-white/12 px-4 py-2 text-xs text-slate-200 md:flex"
               style={{ backgroundColor: 'rgba(8, 14, 24, 0.76)' }}
             >
-              <span><strong className="font-semibold text-white">1</strong> Slow Time</span>
+              <span><strong className="font-semibold text-white">1</strong> Slow</span>
               <span><strong className="font-semibold text-white">2</strong> Rewind</span>
-              <span><strong className="font-semibold text-white">3</strong> Phase Shift</span>
+              <span><strong className="font-semibold text-white">3</strong> Phase</span>
+              <span><strong className="font-semibold text-white">4</strong> {hud.powers[3]?.name ?? 'Power'}</span>
+              <span><strong className="font-semibold text-white">F1–F3 / R</strong> Hero</span>
               <span><strong className="font-semibold text-white">LMB</strong> Melee</span>
               <span><strong className="font-semibold text-white">RMB / E</strong> Blast</span>
               <span><strong className="font-semibold text-white">Q</strong> Dodge</span>
               <span><strong className="font-semibold text-white">F</strong> Flight</span>
-              <span><strong className="font-semibold text-white">Z</strong> {hud.walkMode ? 'Walk: On' : 'Walk'}</span>
+              <span><strong className="font-semibold text-white">M</strong> Map</span>
             </div>
           )}
         </div>
@@ -388,33 +634,59 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
         {/* Bottom-right: Data-driven Dimensional Power Bar */}
         <div className="flex items-end gap-2">
           {hud.powers.map((power) => (
-            <PowerSlot key={power.id} power={power} />
+            <PowerSlot key={power.id} power={power} heroAccentHex={hud.heroAccentHex} />
           ))}
         </div>
       </div>
+
+      {/* Skippable Story Dialogue Box */}
+      {hud.mission.dialogue && !hud.worldMapOpen && (
+        <DialogueBox
+          speaker={hud.mission.dialogue.speaker}
+          role={hud.mission.dialogue.role}
+          color={hud.mission.dialogue.color}
+          text={hud.mission.dialogue.text}
+          remaining={hud.mission.dialogue.remaining}
+          onAdvance={onAdvanceDialogue}
+          onSkip={onSkipDialogue}
+        />
+      )}
     </div>
   );
 }
 
-function PowerSlot({ power }: { power: PowerHudState }) {
+function PowerSlot({ power, heroAccentHex }: { power: PowerHudState; heroAccentHex: string }) {
   const cdPct =
     power.cooldownMax > 0
       ? Math.max(0, Math.min(1, power.cooldownRemaining / power.cooldownMax))
       : 0;
+
+  const isSignature =
+    power.icon === 'echo' || power.icon === 'gravity' || power.icon === 'probability';
 
   const Icon =
     power.icon === 'clock'
       ? Clock
       : power.icon === 'rewind'
         ? RotateCcw
-        : Sparkles;
+        : power.icon === 'echo'
+          ? Copy
+          : power.icon === 'gravity'
+            ? Orbit
+            : power.icon === 'probability'
+              ? GitBranch
+              : Sparkles;
 
   const borderColor = power.active
     ? power.icon === 'phase'
       ? 'rgba(192,132,252,0.85)'
-      : 'rgba(103,232,249,0.85)'
+      : isSignature
+        ? heroAccentHex
+        : 'rgba(103,232,249,0.85)'
     : power.ready
-      ? 'rgba(255,255,255,0.22)'
+      ? isSignature
+        ? `${heroAccentHex}88`
+        : 'rgba(255,255,255,0.22)'
       : 'rgba(255,255,255,0.08)';
 
   return (
@@ -437,7 +709,10 @@ function PowerSlot({ power }: { power: PowerHudState }) {
         />
       )}
 
-      <span className="font-mono-data absolute top-1 left-1.5 text-[10px] font-semibold text-sky-300">
+      <span
+        className="font-mono-data absolute top-1 left-1.5 text-[10px] font-semibold"
+        style={{ color: isSignature ? heroAccentHex : '#7dd3fc' }}
+      >
         {power.keyLabel}
       </span>
       <span className="font-mono-data absolute top-1 right-1.5 text-[9px] text-slate-400">
@@ -449,11 +724,12 @@ function PowerSlot({ power }: { power: PowerHudState }) {
           power.active
             ? power.icon === 'phase'
               ? 'text-violet-300'
-              : 'text-cyan-300'
+              : 'text-white'
             : power.ready
               ? 'text-white'
               : 'text-slate-500'
         }`}
+        style={isSignature && power.ready ? { color: heroAccentHex } : undefined}
       />
 
       <span className="font-mono-data relative z-10 mt-0.5 text-[9px] text-slate-200">
