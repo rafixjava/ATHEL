@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronUp, Pause, Volume2, VolumeX } from 'lucide-react';
-import type { HudSnapshot } from '../game/core/engine';
+import { ChevronDown, ChevronUp, Clock, Pause, RotateCcw, Sparkles, Volume2, VolumeX } from 'lucide-react';
+import type { HudSnapshot, PowerHudState } from '../game/core/engine';
 
 interface HudOverlayProps {
   hud: HudSnapshot;
@@ -67,6 +67,88 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
         />
       )}
 
+      {/* Subtle Time Slow edge vignette */}
+      {hud.timeSlowBlend > 0.02 && (
+        <div
+          className="pointer-events-none fixed inset-0"
+          style={{
+            opacity: hud.timeSlowBlend * 0.55,
+            background:
+              'radial-gradient(circle at center, rgba(56,189,248,0) 46%, rgba(14,116,144,0.72) 100%)',
+          }}
+        />
+      )}
+
+      {/* Brief Rewind pulse overlay */}
+      {hud.isRewinding && (
+        <div
+          className="pointer-events-none fixed inset-0"
+          style={{
+            background:
+              'radial-gradient(circle at center, rgba(167,139,250,0.08) 28%, rgba(56,189,248,0.42) 100%)',
+          }}
+        />
+      )}
+
+      {/* Smooth Phase Shift / Rift warp flash */}
+      {hud.phaseFlash > 0.02 && (
+        <div
+          className="pointer-events-none fixed inset-0"
+          style={{
+            opacity: hud.phaseFlash * 0.65,
+            background: hud.inPhaseRealm
+              ? 'radial-gradient(circle at center, rgba(192,132,252,0.22) 0%, rgba(76,29,149,0.88) 100%)'
+              : 'radial-gradient(circle at center, rgba(125,211,252,0.28) 0%, rgba(14,116,144,0.82) 100%)',
+          }}
+        />
+      )}
+
+      {/* Minimalist center aim reticle + soft-homing lock cue + charge ring */}
+      {!hud.isRespawning && (
+        <div className="pointer-events-none fixed inset-0 flex items-center justify-center">
+          <div className="relative flex h-12 w-12 items-center justify-center">
+            {hud.blastCharge > 0.01 && (
+              <svg className="absolute inset-0 -rotate-90" viewBox="0 0 48 48" aria-hidden="true">
+                <circle
+                  cx="24"
+                  cy="24"
+                  r="19"
+                  fill="none"
+                  stroke="rgba(255,255,255,0.18)"
+                  strokeWidth="2.5"
+                />
+                <circle
+                  cx="24"
+                  cy="24"
+                  r="19"
+                  fill="none"
+                  stroke={hud.blastCharge > 0.85 ? '#ffffff' : '#4fd2ff'}
+                  strokeWidth="2.8"
+                  strokeLinecap="round"
+                  strokeDasharray={119.38}
+                  strokeDashoffset={119.38 * (1 - hud.blastCharge)}
+                />
+              </svg>
+            )}
+            <div
+              className="rounded-full transition-transform duration-75"
+              style={{
+                width: hud.aimHasTarget ? 6 : 4,
+                height: hud.aimHasTarget ? 6 : 4,
+                backgroundColor: hud.blastCharge > 0.85 ? '#ffffff' : hud.aimHasTarget ? '#4fd2ff' : 'rgba(255,255,255,0.72)',
+                boxShadow: hud.aimHasTarget ? '0 0 8px rgba(79,210,255,0.9)' : '0 0 4px rgba(0,0,0,0.6)',
+              }}
+            />
+            {hud.aimHasTarget && (
+              <div
+                className="absolute h-5 w-5 rotate-45 border border-sky-300/80"
+                style={{ opacity: 0.85 }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Top perimeter row */}
       <div className="flex items-start justify-between gap-4">
         {/* Top-left: Region, mode, and Health / Energy bars */}
@@ -74,14 +156,21 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
           className="min-w-[230px] rounded-lg border border-white/12 px-4 py-3 text-slate-100"
           style={{ backgroundColor: 'rgba(8, 14, 24, 0.74)' }}
         >
-          <div className="font-display text-sm font-semibold tracking-wide text-white">
-            {hud.regionName}
+          <div className="flex items-center justify-between gap-3">
+            <div className="font-display text-sm font-semibold tracking-wide text-white">
+              {hud.regionName}
+            </div>
+            {hud.inPhaseRealm && (
+              <span className="text-[11px] font-semibold tracking-wide text-violet-300">
+                Echo Realm
+              </span>
+            )}
           </div>
           <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-300">
             <span>{hud.heroName}</span>
             <span aria-hidden="true">&middot;</span>
-            <span className={hud.isBoosting ? 'font-semibold text-sky-300' : hud.isFlying ? 'text-sky-200' : 'text-slate-200'}>
-              {MODE_LABELS[hud.mode]}
+            <span className={hud.isBoosting || hud.isDiving ? 'font-semibold text-sky-300' : hud.isFlying ? 'text-sky-200' : 'text-slate-200'}>
+              {hud.isDiving ? 'Diving' : MODE_LABELS[hud.mode]}
             </span>
           </div>
 
@@ -139,9 +228,18 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
             </span>
             <span aria-hidden="true" className="text-white/25">|</span>
             <span className="font-mono-data text-slate-300">
-              Drones {hud.enemiesAlive} &middot; KO {hud.enemiesDefeated}
+              {hud.inPhaseRealm ? 'Wraiths' : 'Drones'} {hud.enemiesAlive} &middot; KO {hud.enemiesDefeated}
             </span>
           </div>
+
+          {hud.riftBanner && (
+            <div
+              className="rounded-md border border-violet-300/40 px-3.5 py-1 text-xs font-medium text-violet-100"
+              style={{ backgroundColor: 'rgba(28, 16, 48, 0.86)' }}
+            >
+              {hud.riftBanner}
+            </div>
+          )}
 
           {hud.lockedTarget && (
             <div
@@ -275,19 +373,94 @@ export function HudOverlay({ hud, onPause, onToggleMute, onRespawnNow }: HudOver
               className="hidden flex-wrap items-center justify-center gap-x-3.5 gap-y-1 rounded-lg rounded-t-none border border-white/12 px-4 py-2 text-xs text-slate-200 md:flex"
               style={{ backgroundColor: 'rgba(8, 14, 24, 0.76)' }}
             >
-              <span><strong className="font-semibold text-white">LMB / J</strong> Melee Combo</span>
-              <span><strong className="font-semibold text-white">RMB / K</strong> Energy Blast</span>
-              <span><strong className="font-semibold text-white">R</strong> Dodge</span>
-              <span><strong className="font-semibold text-white">Tab</strong> Lock-On</span>
-              <span><strong className="font-semibold text-white">G</strong> Spawn Drones</span>
+              <span><strong className="font-semibold text-white">1</strong> Slow Time</span>
+              <span><strong className="font-semibold text-white">2</strong> Rewind</span>
+              <span><strong className="font-semibold text-white">3</strong> Phase Shift</span>
+              <span><strong className="font-semibold text-white">LMB</strong> Melee</span>
+              <span><strong className="font-semibold text-white">RMB / E</strong> Blast</span>
+              <span><strong className="font-semibold text-white">Q</strong> Dodge</span>
               <span><strong className="font-semibold text-white">F</strong> Flight</span>
-              <span><strong className="font-semibold text-white">X</strong> {hud.walkMode ? 'Walk: On' : 'Walk'}</span>
+              <span><strong className="font-semibold text-white">Z</strong> {hud.walkMode ? 'Walk: On' : 'Walk'}</span>
             </div>
           )}
         </div>
 
-        <div className="hidden w-[160px] md:block" />
+        {/* Bottom-right: Data-driven Dimensional Power Bar */}
+        <div className="flex items-end gap-2">
+          {hud.powers.map((power) => (
+            <PowerSlot key={power.id} power={power} />
+          ))}
+        </div>
       </div>
+    </div>
+  );
+}
+
+function PowerSlot({ power }: { power: PowerHudState }) {
+  const cdPct =
+    power.cooldownMax > 0
+      ? Math.max(0, Math.min(1, power.cooldownRemaining / power.cooldownMax))
+      : 0;
+
+  const Icon =
+    power.icon === 'clock'
+      ? Clock
+      : power.icon === 'rewind'
+        ? RotateCcw
+        : Sparkles;
+
+  const borderColor = power.active
+    ? power.icon === 'phase'
+      ? 'rgba(192,132,252,0.85)'
+      : 'rgba(103,232,249,0.85)'
+    : power.ready
+      ? 'rgba(255,255,255,0.22)'
+      : 'rgba(255,255,255,0.08)';
+
+  return (
+    <div
+      className="relative flex h-14 w-14 flex-col items-center justify-center overflow-hidden rounded-lg border text-slate-100"
+      style={{
+        backgroundColor: power.active ? 'rgba(20, 32, 54, 0.9)' : 'rgba(8, 14, 24, 0.78)',
+        borderColor,
+      }}
+      title={`${power.name} (${power.energyCost} Energy)`}
+    >
+      {/* Cooldown sweep curtain */}
+      {cdPct > 0.005 && (
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0"
+          style={{
+            height: `${cdPct * 100}%`,
+            backgroundColor: 'rgba(2, 6, 23, 0.72)',
+          }}
+        />
+      )}
+
+      <span className="font-mono-data absolute top-1 left-1.5 text-[10px] font-semibold text-sky-300">
+        {power.keyLabel}
+      </span>
+      <span className="font-mono-data absolute top-1 right-1.5 text-[9px] text-slate-400">
+        {power.energyCost}
+      </span>
+
+      <Icon
+        className={`relative z-10 h-5 w-5 ${
+          power.active
+            ? power.icon === 'phase'
+              ? 'text-violet-300'
+              : 'text-cyan-300'
+            : power.ready
+              ? 'text-white'
+              : 'text-slate-500'
+        }`}
+      />
+
+      <span className="font-mono-data relative z-10 mt-0.5 text-[9px] text-slate-200">
+        {power.cooldownRemaining > 0.05 && !power.active
+          ? `${power.cooldownRemaining.toFixed(1)}s`
+          : power.statusText ?? power.name.split(' ')[0]}
+      </span>
     </div>
   );
 }

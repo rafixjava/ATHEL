@@ -201,20 +201,44 @@ export class SoundEngine {
     osc.stop(now + 0.22);
   }
 
-  public playEnergyBlast(): void {
+  public playEnergyBlast(chargeRatio = 0): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const c = Math.max(0, Math.min(1, chargeRatio));
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = c > 0.35 ? 'sawtooth' : 'sine';
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1600 + c * 1400, now);
+    filter.frequency.exponentialRampToValueAtTime(220, now + 0.25 + c * 0.2);
+
+    osc.frequency.setValueAtTime(720 - c * 180, now);
+    osc.frequency.exponentialRampToValueAtTime(110 - c * 40, now + 0.24 + c * 0.18);
+    gain.gain.setValueAtTime(0.16 + c * 0.12, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26 + c * 0.2);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.48);
+  }
+
+  public playChargeStart(): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(760, now);
-    osc.frequency.exponentialRampToValueAtTime(160, now + 0.22);
-    gain.gain.setValueAtTime(0.17, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(640, now + 0.45);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.08, now + 0.18);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
     osc.connect(gain);
     gain.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + 0.25);
+    osc.stop(now + 0.5);
   }
 
   public playDodge(): void {
@@ -326,6 +350,87 @@ export class SoundEngine {
     gain.connect(this.masterGain);
     osc.start(now);
     osc.stop(now + 0.45);
+  }
+
+  public playTimeSlow(activating: boolean): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    if (activating) {
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(92, now + 0.55);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+    } else {
+      osc.frequency.setValueAtTime(110, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.32);
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    }
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.65);
+  }
+
+  public playRewind(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(160, now);
+    osc.frequency.exponentialRampToValueAtTime(880, now + 0.28);
+    osc.frequency.exponentialRampToValueAtTime(320, now + 0.52);
+    gain.gain.setValueAtTime(0.18, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.56);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.58);
+  }
+
+  public playPhaseShift(enteringPhase: boolean): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    for (const ratio of [1, 1.5]) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.Q.value = 2.4;
+      filter.frequency.setValueAtTime(enteringPhase ? 260 * ratio : 920 * ratio, now);
+      filter.frequency.exponentialRampToValueAtTime(enteringPhase ? 1200 * ratio : 220 * ratio, now + 0.38);
+      osc.frequency.setValueAtTime(enteringPhase ? 140 * ratio : 360 * ratio, now);
+      osc.frequency.exponentialRampToValueAtTime(enteringPhase ? 420 * ratio : 120 * ratio, now + 0.38);
+      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.44);
+    }
+  }
+
+  public playRiftWarp(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(1040, now + 0.18);
+    osc.frequency.exponentialRampToValueAtTime(340, now + 0.42);
+    gain.gain.setValueAtTime(0.2, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.48);
   }
 
   public dispose(): void {

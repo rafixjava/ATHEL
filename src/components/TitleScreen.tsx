@@ -16,7 +16,7 @@ export function TitleScreen({ onStart }: TitleScreenProps) {
 
       <div className="relative max-w-xl pt-6 md:pt-12">
         <div className="mb-3 text-xs font-medium tracking-[0.22em] text-sky-200/85">
-          Stage 1 · Terrain Streaming &amp; Flight
+          Stage 3 · Dimensional Powers
         </div>
 
         {/* Bespoke inline SVG title lockup */}
@@ -67,7 +67,7 @@ export function TitleScreen({ onStart }: TitleScreenProps) {
 
       {/* Single flat control-hint line */}
       <div className="relative text-xs tracking-wide text-slate-100/80">
-        WASD Move &middot; Shift Sprint / Boost &middot; Space Jump / Ascend &middot; F Toggle Flight &middot; Mouse Look &middot; Esc Pause
+        WASD Move &middot; F Flight &middot; 1 Slow Time &middot; 2 Rewind &middot; 3 Phase Shift &middot; LMB Melee &middot; RMB / E Blast &middot; Esc Pause
       </div>
     </div>
   );

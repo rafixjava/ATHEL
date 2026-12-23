@@ -89,6 +89,18 @@ export class SkyDome {
     this.mesh.renderOrder = -10;
   }
 
+  public setPalette(
+    zenith: THREE.ColorRepresentation,
+    horizon: THREE.ColorRepresentation,
+    ground: THREE.ColorRepresentation,
+    sun: THREE.ColorRepresentation,
+  ): void {
+    (this.material.uniforms.uZenithColor.value as THREE.Color).set(zenith);
+    (this.material.uniforms.uHorizonColor.value as THREE.Color).set(horizon);
+    (this.material.uniforms.uGroundColor.value as THREE.Color).set(ground);
+    (this.material.uniforms.uSunColor.value as THREE.Color).set(sun);
+  }
+
   public update(cameraPos: THREE.Vector3, elapsed: number): void {
     this.mesh.position.copy(cameraPos);
     this.material.uniforms.uTime.value = elapsed;

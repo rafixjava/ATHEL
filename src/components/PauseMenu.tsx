@@ -7,16 +7,20 @@ interface PauseMenuProps {
 
 const CONTROL_ROWS: Array<[string, string]> = [
   ['W / A / S / D', 'Move or steer flight'],
-  ['X', 'Toggle Walk / Jog on ground'],
   ['Shift', 'Sprint on ground / Boost in flight'],
-  ['Space (or E)', 'Jump / Ascend in flight'],
-  ['C / Q / Ctrl', 'Descend (hold to land)'],
+  ['Space', 'Jump / Ascend (2x in air = Flight)'],
+  ['C / Ctrl', 'Descend / Fast dive while falling'],
   ['F', 'Toggle Flight on / off'],
-  ['LMB / J', '3-hit Melee Combo'],
-  ['RMB / K', 'Ranged Energy Blast'],
-  ['R / Alt', 'Dodge (brief invulnerability)'],
-  ['Tab', 'Toggle / Cycle Soft Lock-On'],
-  ['G', 'Spawn test drone squad'],
+  ['Z', 'Toggle Walk / Jog on ground'],
+  ['LMB (or J)', '3-hit Melee Combo'],
+  ['RMB / E (or K)', 'Energy Blast (tap bolt / hold charge)'],
+  ['Q (or Alt)', 'Dodge dash (brief i-frames)'],
+  ['Tab / MMB (or T)', 'Toggle / Cycle Soft Lock-On'],
+  ['1', 'Slow Time (enemies & shots)'],
+  ['2', 'Rewind last 5 seconds (keeps energy spent)'],
+  ['3', 'Phase Shift (normal / Echo Realm + rifts)'],
+  ['B', 'Spawn test enemies ahead'],
+  ['H', 'Hide / show controls bar'],
   ['Esc', 'Pause / Resume'],
 ];
 
@@ -34,7 +38,7 @@ export function PauseMenu({ muted, onResume, onResetSpawn, onToggleMute }: Pause
           Paused
         </div>
         <p className="mt-1 text-xs text-slate-400">
-          Stage 1 &middot; Meridian Free Roam
+          Stage 3 &middot; Dimensional Powers
         </p>
 
         <div className="mt-6 flex flex-col gap-2.5">

@@ -4,10 +4,16 @@ import { WORLD_CONFIG } from '../../data/worldConfig';
 import { getTerrainHeight } from '../world/terrainMath';
 import { buildDroneModel, type DroneRig } from './droneModel';
 
+import { POWERS_CONFIG } from '../../data/powersConfig';
+import { buildPhaseEnemyModel } from './phaseEnemyModel';
+
 export type DroneAIState = 'patrol' | 'chase' | 'telegraph' | 'retreat';
+export type WorldRealm = 'normal' | 'phase';
 
 export interface DroneEntity {
   id: number;
+  kind: 'drone' | 'wraith';
+  realm: WorldRealm;
   rig: DroneRig;
   localPos: THREE.Vector3;
   velocity: THREE.Vector3;
@@ -49,24 +55,53 @@ const EYE_COLORS = {
   retreat: 0x9b7cff,
 } as const;
 
+const WRAITH_EYE_COLORS = {
+  patrol: 0x38bdf8,
+  chase: 0xc084fc,
+  telegraph: 0xff70f0,
+  retreat: 0x818cf8,
+} as const;
+
 /**
- * Manages all active Aegis Striker drones:
- * patrol -> detect -> chase -> telegraph (clear warning!) -> attack -> retreat (low HP).
+ * Manages active enemies across both realms:
+ * - Normal realm: Aegis Striker drones
+ * - Parallel Echo Realm: Echo Wraith crystalline skirmishers
  */
 export class DroneManager {
   public readonly root = new THREE.Group();
   public readonly drones: DroneEntity[] = [];
+  public activeRealm: WorldRealm = 'normal';
   private nextId = 1;
 
   constructor() {
-    this.root.name = 'DroneEnemyManager';
+    this.root.name = 'EnemyManager';
+  }
+
+  public setActiveRealm(realm: WorldRealm): void {
+    this.activeRealm = realm;
+    for (let i = 0; i < this.drones.length; i++) {
+      const d = this.drones[i];
+      d.rig.root.visible = d.alive && d.realm === realm;
+    }
+  }
+
+  public getActiveCount(): number {
+    let c = 0;
+    for (let i = 0; i < this.drones.length; i++) {
+      if (this.drones[i].alive && this.drones[i].realm === this.activeRealm) c++;
+    }
+    return c;
   }
 
   public spawnInitialGroups(originX: number, originZ: number): void {
     this.clearAll();
-    // Two visible small groups near Vance Overlook so combat is immediately reachable
-    this.spawnGroup(-16, -28, 3, originX, originZ);
-    this.spawnGroup(28, -42, 2, originX, originZ);
+    // Normal realm drone squads
+    this.spawnGroup(-16, -28, 3, originX, originZ, 'drone', 'normal');
+    this.spawnGroup(28, -42, 2, originX, originZ, 'drone', 'normal');
+    // Parallel Echo Realm wraith squads near Vance Overlook & Phase Rifts
+    this.spawnGroup(14, -30, 3, originX, originZ, 'wraith', 'phase');
+    this.spawnGroup(-28, -48, 2, originX, originZ, 'wraith', 'phase');
+    this.setActiveRealm(this.activeRealm);
   }
 
   public spawnGroup(
@@ -75,8 +110,10 @@ export class DroneManager {
     count: number,
     originX: number,
     originZ: number,
+    kind: 'drone' | 'wraith' = this.activeRealm === 'phase' ? 'wraith' : 'drone',
+    realm: WorldRealm = this.activeRealm,
   ): void {
-    const cfg = COMBAT_CONFIG.drone;
+    const cfg = kind === 'wraith' ? POWERS_CONFIG.wraith : COMBAT_CONFIG.drone;
     const baseWX = originX + centerLocalX;
     const baseWZ = originZ + centerLocalZ;
     for (let i = 0; i < count; i++) {
@@ -87,13 +124,16 @@ export class DroneManager {
       const gy = Math.max(WORLD_CONFIG.seaLevel, getTerrainHeight(wx, wz, 'full'));
       const alt = cfg.preferredAltitude + 1.5 + Math.random() * 2.8;
 
-      const rig = buildDroneModel();
+      const rig = kind === 'wraith' ? buildPhaseEnemyModel() : buildDroneModel();
       const localPos = new THREE.Vector3(wx - originX, gy + alt, wz - originZ);
       rig.root.position.copy(localPos);
+      rig.root.visible = realm === this.activeRealm;
       this.root.add(rig.root);
 
       this.drones.push({
         id: this.nextId++,
+        kind,
+        realm,
         rig,
         localPos,
         velocity: new THREE.Vector3(),
@@ -155,10 +195,9 @@ export class DroneManager {
     cameraPos: THREE.Vector3,
     originX: number,
     originZ: number,
-    onShot: (event: DroneShotEvent) => void,
+    onShot: (event: DroneShotEvent & { kind: 'drone' | 'wraith' }) => void,
     onTelegraphStart: (event: DroneTelegraphEvent) => void,
   ): void {
-    const cfg = COMBAT_CONFIG.drone;
     const playerTargetY = playerPos.y + 1.25;
 
     for (let i = this.drones.length - 1; i >= 0; i--) {
@@ -167,6 +206,12 @@ export class DroneManager {
         this.drones.splice(i, 1);
         continue;
       }
+      if (d.realm !== this.activeRealm) {
+        d.rig.root.visible = false;
+        continue;
+      }
+      d.rig.root.visible = true;
+      const cfg = d.kind === 'wraith' ? POWERS_CONFIG.wraith : COMBAT_CONFIG.drone;
 
       d.attackCooldown = Math.max(0, d.attackCooldown - dt);
       d.hurtFlashTimer = Math.max(0, d.hurtFlashTimer - dt);
@@ -193,7 +238,7 @@ export class DroneManager {
               playerPos.z - _muzzleWorld.z,
             )
             .normalize();
-          onShot({ origin: _muzzleWorld.clone(), direction: _shotDir.clone() });
+          onShot({ origin: _muzzleWorld.clone(), direction: _shotDir.clone(), kind: d.kind });
 
           d.state = lowHp ? 'retreat' : 'chase';
           d.attackCooldown = lowHp ? cfg.retreatAttackCooldown : cfg.attackCooldown;
@@ -274,11 +319,11 @@ export class DroneManager {
         _desiredVel.set(0, Math.sin(elapsed * 8) * 0.5, 0);
       }
 
-      // Soft separation between nearby drones so squads don't stack inside each other
+      // Soft separation between nearby enemies in the same realm
       for (let j = 0; j < this.drones.length; j++) {
         if (i === j) continue;
         const other = this.drones[j];
-        if (!other.alive) continue;
+        if (!other.alive || other.realm !== d.realm) continue;
         const sx = d.localPos.x - other.localPos.x;
         const sy = d.localPos.y - other.localPos.y;
         const sz = d.localPos.z - other.localPos.z;
@@ -331,16 +376,16 @@ export class DroneManager {
       d.rig.gyroRing.rotation.z += dt * (d.state === 'telegraph' ? 8.5 : 2.8);
       d.rig.body.position.y = Math.sin(elapsed * 3.1 + d.hoverPhase) * 0.14;
 
-      // Eye color reflects AI state; armor flashes white-amber on damage
-      const targetEye = EYE_COLORS[d.state];
+      // Eye color reflects AI state; armor flashes white-amber / bright violet on damage
+      const targetEye = d.kind === 'wraith' ? WRAITH_EYE_COLORS[d.state] : EYE_COLORS[d.state];
       d.rig.eyeMaterial.color.setHex(targetEye);
       d.rig.eyeMaterial.emissive.setHex(targetEye);
       if (d.hurtFlashTimer > 0) {
         const flash = d.hurtFlashTimer / cfg.hurtFlashDuration;
-        d.rig.armorMat.emissive.setHex(0xffc99e);
+        d.rig.armorMat.emissive.setHex(d.kind === 'wraith' ? 0xf5d0fe : 0xffc99e);
         d.rig.armorMat.emissiveIntensity = flash * 1.6;
       } else {
-        d.rig.armorMat.emissiveIntensity = 0;
+        d.rig.armorMat.emissiveIntensity = d.kind === 'wraith' ? 0.35 : 0;
       }
 
       // Attack telegraph warning ring + laser sight aimed straight at player!
@@ -350,7 +395,11 @@ export class DroneManager {
         d.rig.warningRing.visible = true;
         d.rig.warningRing.scale.setScalar(2.4 - progress * 1.65);
         d.rig.warningRingMat.opacity = Math.min(1, (0.35 + progress * 0.65) * pulse);
-        d.rig.warningRingMat.color.setHex(progress > 0.65 ? 0xffef9e : 0xff5a28);
+        d.rig.warningRingMat.color.setHex(
+          d.kind === 'wraith'
+            ? progress > 0.65 ? 0xffffff : 0xe879f9
+            : progress > 0.65 ? 0xffef9e : 0xff5a28,
+        );
 
         d.rig.aimBeam.visible = true;
         d.rig.aimBeam.scale.set(1 + progress * 0.8, 1 + progress * 0.8, Math.min(dist, 42));
@@ -371,6 +420,136 @@ export class DroneManager {
         d.rig.hpFillMat.color.setHex(ratio <= cfg.retreatHealthRatio ? 0xb484ff : 0xff5d47);
       }
     }
+  }
+
+  public captureStates(
+    originX: number,
+    originZ: number,
+    outSlots: Array<{
+      id: number;
+      kind: 'drone' | 'wraith';
+      realm: WorldRealm;
+      worldX: number;
+      worldY: number;
+      worldZ: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      hp: number;
+      maxHp: number;
+      state: DroneAIState;
+      alive: boolean;
+    }>,
+    maxCount: number,
+  ): number {
+    const n = Math.min(this.drones.length, maxCount);
+    for (let i = 0; i < n; i++) {
+      const d = this.drones[i];
+      const s = outSlots[i];
+      s.id = d.id;
+      s.kind = d.kind;
+      s.realm = d.realm;
+      s.worldX = originX + d.localPos.x;
+      s.worldY = d.localPos.y;
+      s.worldZ = originZ + d.localPos.z;
+      s.vx = d.velocity.x;
+      s.vy = d.velocity.y;
+      s.vz = d.velocity.z;
+      s.hp = d.hp;
+      s.maxHp = d.maxHp;
+      s.state = d.state;
+      s.alive = d.alive;
+    }
+    return n;
+  }
+
+  public restoreStates(
+    originX: number,
+    originZ: number,
+    slots: Array<{
+      id: number;
+      kind: 'drone' | 'wraith';
+      realm: WorldRealm;
+      worldX: number;
+      worldY: number;
+      worldZ: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      hp: number;
+      maxHp: number;
+      state: DroneAIState;
+      alive: boolean;
+    }>,
+    count: number,
+  ): void {
+    // Map existing alive entities by id
+    const existingById = new Map<number, DroneEntity>();
+    for (let i = 0; i < this.drones.length; i++) {
+      existingById.set(this.drones[i].id, this.drones[i]);
+    }
+
+    const nextList: DroneEntity[] = [];
+    for (let i = 0; i < count; i++) {
+      const s = slots[i];
+      if (!s.alive) continue;
+      let d = existingById.get(s.id);
+      if (d) {
+        existingById.delete(s.id);
+        d.localPos.set(s.worldX - originX, s.worldY, s.worldZ - originZ);
+        d.velocity.set(s.vx, s.vy, s.vz);
+        d.knockbackVel.set(0, 0, 0);
+        d.hp = s.hp;
+        d.maxHp = s.maxHp;
+        d.state = s.state;
+        d.telegraphTimer = 0;
+        d.alive = true;
+        d.rig.root.position.copy(d.localPos);
+        d.rig.root.visible = d.realm === this.activeRealm;
+        nextList.push(d);
+      } else {
+        // Recreate enemy if it was defeated within the last 5 seconds
+        const rig = s.kind === 'wraith' ? buildPhaseEnemyModel() : buildDroneModel();
+        const localPos = new THREE.Vector3(s.worldX - originX, s.worldY, s.worldZ - originZ);
+        rig.root.position.copy(localPos);
+        rig.root.visible = s.realm === this.activeRealm;
+        this.root.add(rig.root);
+        d = {
+          id: s.id,
+          kind: s.kind,
+          realm: s.realm,
+          rig,
+          localPos,
+          velocity: new THREE.Vector3(s.vx, s.vy, s.vz),
+          knockbackVel: new THREE.Vector3(),
+          anchorWorldX: s.worldX,
+          anchorWorldZ: s.worldZ,
+          patrolAngle: Math.random() * Math.PI * 2,
+          patrolDir: i % 2 === 0 ? 1 : -1,
+          hoverPhase: Math.random() * Math.PI * 2,
+          hp: s.hp,
+          maxHp: s.maxHp,
+          state: s.state,
+          attackCooldown: 1.0,
+          telegraphTimer: 0,
+          hurtFlashTimer: 0,
+          alive: true,
+        };
+        nextList.push(d);
+      }
+    }
+
+    // Remove any entities that were spawned after the snapshot
+    for (const leftover of existingById.values()) {
+      this.root.remove(leftover.rig.root);
+      leftover.rig.dispose();
+    }
+
+    this.drones.length = 0;
+    for (let i = 0; i < nextList.length; i++) {
+      this.drones.push(nextList[i]);
+    }
+    this.setActiveRealm(this.activeRealm);
   }
 
   public clearAll(): void {

@@ -118,17 +118,22 @@ export class CameraRig {
     mode: MovementMode,
     speedMs: number,
     isFlying: boolean,
+    isDiving: boolean,
     originX: number,
     originZ: number,
   ): void {
     const cfg = MOVEMENT_CONFIG.camera;
 
-    // Smooth pull-back & FOV per flight/movement state
+    // Smooth pull-back & FOV per flight/movement/dive state
     let pullback = 0;
     let targetFov: number = cfg.baseFov;
     if (mode === 'boost') {
       pullback = cfg.boostPullback;
       targetFov = cfg.boostFov;
+    } else if (isDiving && !isFlying) {
+      const diveT = THREE.MathUtils.clamp((speedMs - 14) / 60, 0, 1);
+      pullback = THREE.MathUtils.lerp(0.8, 3.0, diveT);
+      targetFov = THREE.MathUtils.lerp(cfg.baseFov + 4, 78, diveT);
     } else if (mode === 'braking') {
       pullback = cfg.brakePullback;
       targetFov = cfg.brakeFov;

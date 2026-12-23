@@ -30,6 +30,7 @@ export interface HeroRig {
   capeMid: THREE.Group;
   capeLower: THREE.Group;
   chestGlow: THREE.Mesh;
+  chargeOrb: THREE.Mesh;
   thrusterGlows: THREE.Mesh[];
   contactShadow: THREE.Mesh;
   /** Exact anatomical constants for sagittal 2-bone IK foot grounding. */
@@ -309,6 +310,23 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
   const leftArm = buildArm(-1);
   const rightArm = buildArm(1);
 
+  // Right-hand palm charge orb for hold-to-charge Energy Blast
+  const chargeOrbGeo = track(new THREE.SphereGeometry(0.24, 14, 12));
+  const chargeOrbMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xaef4ff,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  );
+  const chargeOrb = new THREE.Mesh(chargeOrbGeo, chargeOrbMat);
+  chargeOrb.position.set(0, -0.06, -0.04);
+  chargeOrb.scale.setScalar(0.01);
+  chargeOrb.visible = false;
+  rightArm.hand.add(chargeOrb);
+
   // LEGS (hip -> thigh -> knee -> shin -> ankle -> foot + thruster)
   const thighGeo = track(new THREE.CapsuleGeometry(0.088, 0.28, 4, 8));
   const kneeCapGeo = track(new THREE.SphereGeometry(0.072, 10, 8));
@@ -430,6 +448,7 @@ export function buildHeroModel(spec: HeroSpec, textures: ProceduralTextures): He
     capeMid,
     capeLower,
     chestGlow,
+    chargeOrb,
     thrusterGlows,
     contactShadow,
     metrics,

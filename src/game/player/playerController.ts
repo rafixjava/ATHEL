@@ -45,6 +45,7 @@ export interface PlayerTelemetry {
   mode: MovementMode;
   isFlying: boolean;
   isBoosting: boolean;
+  isDiving: boolean;
   walkMode: boolean;
 }
 
@@ -143,6 +144,7 @@ export class PlayerController {
   public isGrounded = true;
   public isFlying = false;
   public isBoosting = false;
+  public isDiving = false;
   public mode: MovementMode = 'idle';
 
   // Timers & state trackers
@@ -154,6 +156,9 @@ export class PlayerController {
   private landingDuration = 0.2;
   private landingIntensity = 0;
   private peakFallSpeed = 0;
+  private exitedFlightMidAir = false;
+  private heightAboveFloor = 0;
+  private fallDiveBlend = 0;
 
   private takeoffTimer = 0;
   private flightLandingTimer = 0;
@@ -224,6 +229,10 @@ export class PlayerController {
     this.isFlying = false;
     this.isGrounded = true;
     this.isBoosting = false;
+    this.isDiving = false;
+    this.exitedFlightMidAir = false;
+    this.fallDiveBlend = 0;
+    this.heightAboveFloor = 0;
     this.mode = 'idle';
     this.jumpAnticipationTimer = 0;
     this.landingTimer = 0;
@@ -427,12 +436,27 @@ export class PlayerController {
       this.landingTimer = 0;
     }
 
-    // Vertical gravity integration
+    // Vertical gravity integration (with optional faster power-dive when holding descend in mid-air)
+    const preFloorY = Math.max(
+      WORLD_CONFIG.seaLevel - 0.05,
+      getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
+    );
+    this.heightAboveFloor = Math.max(0, this.currPos.y - preFloorY);
+
     if (!this.isGrounded) {
-      this.velocity.y -= cfg.gravity * dt;
+      const powerDive = input.descend && (this.exitedFlightMidAir || this.velocity.y < -4 || this.heightAboveFloor > 5);
+      const effGravity = powerDive ? cfg.gravity * 2.1 : this.exitedFlightMidAir ? cfg.gravity * 1.45 : cfg.gravity;
+      const terminalFall = powerDive ? 115 : this.exitedFlightMidAir ? 86 : 64;
+      this.velocity.y = Math.max(-terminalFall, this.velocity.y - effGravity * dt);
       if (this.velocity.y < 0) {
         this.peakFallSpeed = Math.max(this.peakFallSpeed, -this.velocity.y);
       }
+      this.isDiving =
+        this.velocity.y < -11 &&
+        (this.exitedFlightMidAir || this.velocity.y < -16 || input.descend) &&
+        this.heightAboveFloor > 3.5;
+    } else {
+      this.isDiving = false;
     }
 
     this.currPos.addScaledVector(this.velocity, dt);
@@ -441,6 +465,7 @@ export class PlayerController {
       WORLD_CONFIG.seaLevel - 0.05,
       getTerrainHeight(originX + this.currPos.x, originZ + this.currPos.z, 'full'),
     );
+    this.heightAboveFloor = Math.max(0, this.currPos.y - floorY);
 
     if (this.currPos.y <= floorY + 0.02) {
       if (!this.isGrounded && this.peakFallSpeed > cfg.minLandingSpeed) {
@@ -463,6 +488,8 @@ export class PlayerController {
       this.currPos.y = floorY;
       this.velocity.y = 0;
       this.isGrounded = true;
+      this.isDiving = false;
+      this.exitedFlightMidAir = false;
       this.peakFallSpeed = 0;
     } else if (this.currPos.y - floorY < 0.72 && this.velocity.y <= 0 && this.isGrounded) {
       // Smoothly stick to downhill slopes while jogging/sprinting
@@ -632,6 +659,8 @@ export class PlayerController {
     const cfg = MOVEMENT_CONFIG.flight;
     this.isFlying = true;
     this.isGrounded = false;
+    this.isDiving = false;
+    this.exitedFlightMidAir = false;
     this.jumpAnticipationTimer = 0;
     this.landingTimer = 0;
     this.takeoffTimer = cfg.takeoffDuration;
@@ -653,6 +682,8 @@ export class PlayerController {
     this.didToggleFlight = true;
     if (touchdown) {
       this.isGrounded = true;
+      this.isDiving = false;
+      this.exitedFlightMidAir = false;
       this.velocity.y = 0;
       this.flightLandingTimer = cfg.landingPoseDuration;
       this.landingIntensity = THREE.MathUtils.clamp(downSpeed / 30, 0.2, 0.9);
@@ -661,6 +692,10 @@ export class PlayerController {
       this.lastLandIntensity = this.landingIntensity;
       this.didLand = true;
       this.mode = 'flight_landing';
+    } else {
+      // Mid-air flight exit immediately enters headfirst gravity drop toward land
+      this.exitedFlightMidAir = true;
+      this.velocity.y = Math.min(this.velocity.y, -4.5);
     }
   }
 
@@ -796,6 +831,7 @@ export class PlayerController {
     outTelemetry.mode = this.mode;
     outTelemetry.isFlying = this.isFlying;
     outTelemetry.isBoosting = this.isBoosting;
+    outTelemetry.isDiving = this.isDiving;
     outTelemetry.walkMode = walkMode;
   }
 
@@ -933,40 +969,151 @@ export class PlayerController {
   private poseAirborne(dt: number, elapsed: number): void {
     const r = this.rig;
     const rising = this.velocity.y > 0.5;
-    const fallIntensity = THREE.MathUtils.clamp(-this.velocity.y / 28, 0, 1);
+    const downSpeed = Math.max(0, -this.velocity.y);
+    const hSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+    const fallIntensity = THREE.MathUtils.clamp(downSpeed / 32, 0, 1);
 
-    r.hips.position.y = damp(r.hips.position.y, r.metrics.hipRestY + (rising ? 0.06 : 0), 12, dt);
-    r.hips.rotation.x = damp(r.hips.rotation.x, rising ? -0.18 : 0.12 * fallIntensity, 8, dt);
+    // Blend smoothly into a headfirst high-speed dive when falling after flight or from height
+    const wantsDive =
+      !rising &&
+      (this.isDiving || (this.exitedFlightMidAir && downSpeed > 3)) &&
+      this.heightAboveFloor > 5.0;
+    const preLandingFlare = THREE.MathUtils.clamp((this.heightAboveFloor - 3.5) / 8.5, 0, 1);
+    const targetDiveBlend = wantsDive
+      ? THREE.MathUtils.clamp((downSpeed - 3) / 18, 0.35, 1) * preLandingFlare
+      : 0;
+    this.fallDiveBlend = damp(this.fallDiveBlend, targetDiveBlend, wantsDive ? 8.5 : 14, dt);
+
+    // Velocity-aligned headfirst pitch: -PI/2 is horizontal forward, -PI is head pointing straight down to land
+    const diveSlopeAngle = Math.atan2(downSpeed, Math.max(4, hSpeed));
+    const headfirstPitch = -THREE.MathUtils.clamp(Math.PI * 0.5 + diveSlopeAngle, 1.62, 2.94);
+
+    const standardHipsX = rising ? -0.18 : 0.08 * fallIntensity;
+    const targetHipsX = THREE.MathUtils.lerp(standardHipsX, headfirstPitch, this.fallDiveBlend);
+
+    r.hips.position.y = damp(
+      r.hips.position.y,
+      r.metrics.hipRestY + (rising ? 0.06 : 0) + this.fallDiveBlend * 0.25,
+      12,
+      dt,
+    );
+    r.hips.rotation.x = damp(r.hips.rotation.x, targetHipsX, 10, dt);
     r.hips.rotation.y = damp(r.hips.rotation.y, 0, 8, dt);
     r.hips.rotation.z = damp(r.hips.rotation.z, 0, 8, dt);
 
-    r.spine.rotation.x = damp(r.spine.rotation.x, rising ? -0.14 : 0.16 * fallIntensity, 8, dt);
+    const diveSpineArch = -0.14; // heroic forward arch along dive line
+    r.spine.rotation.x = damp(
+      r.spine.rotation.x,
+      THREE.MathUtils.lerp(rising ? -0.14 : -0.04, diveSpineArch, this.fallDiveBlend),
+      10,
+      dt,
+    );
     r.spine.rotation.y = damp(r.spine.rotation.y, 0, 8, dt);
     r.spine.rotation.z = damp(r.spine.rotation.z, 0, 8, dt);
     r.chest.rotation.set(0, 0, 0);
-    r.neck.rotation.x = damp(r.neck.rotation.x, rising ? 0.1 : -0.15, 8, dt);
-    r.head.rotation.x = damp(r.head.rotation.x, 0, 8, dt);
 
-    // Rising tuck vs falling brace pose
-    r.leftLeg.hip.rotation.x = damp(r.leftLeg.hip.rotation.x, rising ? 0.58 : 0.28 + fallIntensity * 0.18, 9, dt);
-    r.leftLeg.knee.rotation.x = damp(r.leftLeg.knee.rotation.x, rising ? -0.78 : -0.35 - fallIntensity * 0.25, 9, dt);
-    r.leftLeg.ankle.rotation.x = damp(r.leftLeg.ankle.rotation.x, rising ? -0.18 : -0.3, 9, dt);
+    // Visor tilts forward along local +Y (down toward the rushing terrain below)
+    r.neck.rotation.x = damp(
+      r.neck.rotation.x,
+      THREE.MathUtils.lerp(rising ? 0.1 : -0.18, 0.28, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.head.rotation.x = damp(
+      r.head.rotation.x,
+      THREE.MathUtils.lerp(0, 0.24, this.fallDiveBlend),
+      10,
+      dt,
+    );
 
-    r.rightLeg.hip.rotation.x = damp(r.rightLeg.hip.rotation.x, rising ? -0.22 : 0.45 + fallIntensity * 0.12, 9, dt);
-    r.rightLeg.knee.rotation.x = damp(r.rightLeg.knee.rotation.x, rising ? -0.45 : -0.58, 9, dt);
-    r.rightLeg.ankle.rotation.x = damp(r.rightLeg.ankle.rotation.x, -0.2, 9, dt);
+    // Streamlined legs trail straight behind toward the sky while diving; tuck when bracing for landing
+    r.leftLeg.hip.rotation.x = damp(
+      r.leftLeg.hip.rotation.x,
+      THREE.MathUtils.lerp(rising ? 0.58 : 0.28 + fallIntensity * 0.18, -0.06, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.leftLeg.knee.rotation.x = damp(
+      r.leftLeg.knee.rotation.x,
+      THREE.MathUtils.lerp(rising ? -0.78 : -0.45 - fallIntensity * 0.2, -0.12, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.leftLeg.ankle.rotation.x = damp(
+      r.leftLeg.ankle.rotation.x,
+      THREE.MathUtils.lerp(-0.22, -0.5, this.fallDiveBlend),
+      10,
+      dt,
+    );
 
-    r.leftArm.shoulder.rotation.x = damp(r.leftArm.shoulder.rotation.x, rising ? 0.5 : -0.4, 8, dt);
-    r.rightArm.shoulder.rotation.x = damp(r.rightArm.shoulder.rotation.x, rising ? -0.35 : -0.3, 8, dt);
-    r.leftArm.shoulder.rotation.z = damp(r.leftArm.shoulder.rotation.z, rising ? -0.32 : -0.72, 8, dt);
-    r.rightArm.shoulder.rotation.z = damp(r.rightArm.shoulder.rotation.z, rising ? 0.32 : 0.72, 8, dt);
-    r.leftArm.elbow.rotation.x = damp(r.leftArm.elbow.rotation.x, rising ? 0.65 : 0.35, 8, dt);
-    r.rightArm.elbow.rotation.x = damp(r.rightArm.elbow.rotation.x, rising ? 0.55 : 0.35, 8, dt);
+    r.rightLeg.hip.rotation.x = damp(
+      r.rightLeg.hip.rotation.x,
+      THREE.MathUtils.lerp(rising ? -0.22 : 0.48 + fallIntensity * 0.14, 0.08, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.rightLeg.knee.rotation.x = damp(
+      r.rightLeg.knee.rotation.x,
+      THREE.MathUtils.lerp(rising ? -0.45 : -0.62, -0.22, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.rightLeg.ankle.rotation.x = damp(
+      r.rightLeg.ankle.rotation.x,
+      THREE.MathUtils.lerp(-0.2, -0.44, this.fallDiveBlend),
+      10,
+      dt,
+    );
 
-    const capeTarget = rising ? -0.45 : -(0.95 + fallIntensity * 0.35);
-    r.capeUpper.rotation.x = damp(r.capeUpper.rotation.x, capeTarget, 8, dt);
-    r.capeMid.rotation.x = damp(r.capeMid.rotation.x, Math.sin(elapsed * 14) * 0.16, 10, dt);
-    r.capeLower.rotation.x = damp(r.capeLower.rotation.x, Math.sin(elapsed * 18 - 0.7) * 0.22, 10, dt);
+    // Dive pose: lead right fist reaches toward ground ahead, left arm pinned streamlined back
+    r.leftArm.shoulder.rotation.x = damp(
+      r.leftArm.shoulder.rotation.x,
+      THREE.MathUtils.lerp(rising ? 0.5 : -0.38, -0.16, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.rightArm.shoulder.rotation.x = damp(
+      r.rightArm.shoulder.rotation.x,
+      THREE.MathUtils.lerp(rising ? -0.35 : -0.28, 2.95, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.leftArm.shoulder.rotation.z = damp(
+      r.leftArm.shoulder.rotation.z,
+      THREE.MathUtils.lerp(rising ? -0.32 : -0.68, -0.20, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.rightArm.shoulder.rotation.z = damp(
+      r.rightArm.shoulder.rotation.z,
+      THREE.MathUtils.lerp(rising ? 0.32 : 0.68, 0.10, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.leftArm.elbow.rotation.x = damp(
+      r.leftArm.elbow.rotation.x,
+      THREE.MathUtils.lerp(rising ? 0.65 : 0.35, 0.22, this.fallDiveBlend),
+      10,
+      dt,
+    );
+    r.rightArm.elbow.rotation.x = damp(
+      r.rightArm.elbow.rotation.x,
+      THREE.MathUtils.lerp(rising ? 0.55 : 0.35, 0.12, this.fallDiveBlend),
+      10,
+      dt,
+    );
+
+    // During headfirst dive, local -Y points skyward behind the hero so cape whips straight up behind legs!
+    const whipFreq = 14 + this.fallDiveBlend * 12;
+    const whipAmp = 0.16 + this.fallDiveBlend * 0.12;
+    const capeTarget = THREE.MathUtils.lerp(
+      rising ? -0.45 : -(0.95 + fallIntensity * 0.32),
+      -0.16,
+      this.fallDiveBlend,
+    );
+    r.capeUpper.rotation.x = damp(r.capeUpper.rotation.x, capeTarget + Math.sin(elapsed * whipFreq) * whipAmp * 0.5, 11, dt);
+    r.capeMid.rotation.x = damp(r.capeMid.rotation.x, Math.sin(elapsed * whipFreq - 0.8) * whipAmp, 12, dt);
+    r.capeLower.rotation.x = damp(r.capeLower.rotation.x, Math.sin(elapsed * whipFreq - 1.6) * whipAmp * 1.35, 12, dt);
   }
 
   private poseFlight(dt: number, elapsed: number, horizSpeed: number): void {
@@ -1099,10 +1246,34 @@ export class PlayerController {
     kind: 'none' | 'melee' | 'blast' | 'dodge',
     comboStep: number,
     progress: number, // 0..1 across current combat action
+    chargeRatio: number, // 0..1 while holding Energy Blast
+    elapsed: number,
     dt: number,
   ): void {
-    if (kind === 'none') return;
     const r = this.rig;
+
+    // Right-hand palm charge orb & stance while holding Energy Blast
+    if (chargeRatio > 0.01) {
+      const pulse = 1 + Math.sin(elapsed * 26) * (0.1 + chargeRatio * 0.14);
+      const orbScale = (0.35 + chargeRatio * 1.45) * pulse;
+      r.chargeOrb.visible = true;
+      r.chargeOrb.scale.setScalar(orbScale);
+      const mat = r.chargeOrb.material as THREE.MeshBasicMaterial;
+      mat.color.setHex(chargeRatio > 0.85 ? 0xffffff : 0x62e6ff);
+      mat.opacity = 0.65 + chargeRatio * 0.3;
+
+      if (kind === 'none') {
+        r.spine.rotation.y = damp(r.spine.rotation.y, 0.26 * chargeRatio, 18, dt);
+        r.rightArm.shoulder.rotation.x = damp(r.rightArm.shoulder.rotation.x, 1.56, 22, dt);
+        r.rightArm.shoulder.rotation.z = damp(r.rightArm.shoulder.rotation.z, 0.06, 22, dt);
+        r.rightArm.elbow.rotation.x = damp(r.rightArm.elbow.rotation.x, 0.12, 22, dt);
+      }
+    } else {
+      r.chargeOrb.visible = false;
+      r.chargeOrb.scale.setScalar(0.01);
+    }
+
+    if (kind === 'none') return;
     const env = Math.sin(Math.min(1, Math.max(0, progress)) * Math.PI);
     const snap = Math.min(1, env * 1.35);
 
@@ -1134,7 +1305,7 @@ export class PlayerController {
         r.leftArm.elbow.rotation.x = damp(r.leftArm.elbow.rotation.x, 0.1, 28, dt);
       }
     } else if (kind === 'blast') {
-      // Crisp right-hand energy blast thrust
+      // Crisp right-hand energy blast thrust & recoil
       r.spine.rotation.y = damp(r.spine.rotation.y, 0.34 * snap, 28, dt);
       r.rightArm.shoulder.rotation.x = damp(r.rightArm.shoulder.rotation.x, 1.62 * snap, 34, dt);
       r.rightArm.shoulder.rotation.z = damp(r.rightArm.shoulder.rotation.z, 0.05, 26, dt);
